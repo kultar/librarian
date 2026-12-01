@@ -216,6 +216,16 @@ Callers can pass `select` with dotted paths to keep only what they need. Lists a
 automatically: `["issues.key", "issues.fields.summary"]` returns just the key and summary of every
 issue. This keeps large responses under the size cap and saves LLM context.
 
+## Another form than JSON
+
+Every read asks the API for `application/json`. A caller that needs another form passes
+`accept` with one media type (`application/vnd.github.raw` for a file's text from GitHub), and
+that is sent as the `Accept` header instead. It is an argument of the call, not a field of the
+entry: an entry learned from a spec is rewritten when the spec changes, and a header added to
+an operation by hand would be lost with it. An operation whose description declares an
+`Accept` header parameter of its own still works: that argument replaces the default, and
+`accept` replaces both, so one `Accept` header is sent in every case.
+
 ## Rules enforced by the policy engine
 
 | Situation | Allowed? |

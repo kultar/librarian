@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from fnmatch import fnmatchcase
 from typing import Any
@@ -11,6 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from librarian.registry.models import EntryStatus, Operation
 
 ArgValue = str | int | float | bool | list[str] | list[int]
+
+# One media type as it goes into an Accept header: `type/subtype`, then any parameters
+# (`;as=Table`). Every part is what RFC 9110 calls a token, so nothing in it can end the
+# header, start another one, or name a second type.
+_PART = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+MEDIA_TYPE = re.compile(rf"{_PART}/{_PART}(?:[ \t]*;[ \t]*{_PART}={_PART})*")
 
 
 class Limits(BaseModel):
@@ -190,6 +197,25 @@ class CallRequest(BaseModel):
             if not path.strip() or len(path) > 200:
                 raise ValueError(f"invalid select path {path!r}")
         return paths
+
+    # The media type to ask the API for, where JSON is not the form the caller needs:
+    # "application/vnd.github.raw" for a file's text, which JSON would hold
+    # base64-encoded. One type. It is sent as the Accept header in place of
+    # application/json, and it belongs to the call: a registry entry does not hold it.
+    accept: str | None = Field(default=None, max_length=200)
+
+    @field_validator("accept")
+    @classmethod
+    def _check_accept(cls, value: str | None) -> str | None:
+        wanted = (value or "").strip()
+        if not wanted:  # models often send "" for an argument they do not use
+            return None
+        if not MEDIA_TYPE.fullmatch(wanted):
+            raise ValueError(
+                f"invalid media type {value!r} for accept: give one type, such as "
+                "application/vnd.github.raw"
+            )
+        return wanted
 
 
 class Provenance(BaseModel):

@@ -125,7 +125,7 @@ GitHub is written to, never asked: nothing merged or edited there changes what a
 
 | Skill | What it does | LLM? |
 |---|---|---|
-| `execute` | Run one read operation: `{"skill":"execute","api":"jira","operation":"getIssue","args":{"issueIdOrKey":"ABC-1"}}`. Optional `select` (dotted paths, e.g. `["fields.summary"]`) and `max_pages` | No |
+| `execute` | Run one read operation: `{"skill":"execute","api":"jira","operation":"getIssue","args":{"issueIdOrKey":"ABC-1"}}`. Optional `select` (dotted paths, e.g. `["fields.summary"]`), `max_pages`, and `accept` (one media type to ask the API for in place of JSON: `"application/vnd.github.raw"` gives a file from GitHub as text) | No |
 | `capabilities` | List APIs and read operations, each with the arguments it takes (`args`; `team?` may be left out): `{"skill":"capabilities","query":"issues"}`, with `"api":"jira"` that API alone, and with `"api"` and `"operation"` that operation in full, with what its body holds. An agent that may ask for writes on an API also gets its `write_operations`, each with whether writes through it are `enabled`. An answer too large for an agent's context is shortened and says how to see the rest ([more](#big-apis)) | No |
 | `onboard` | Learn an API: `{"skill":"onboard","api":"jira","spec_url":"https://..."}`, `"base_url"` to auto-discover, or `"docs_url"` + `"base_url"` when there is no spec | No |
 | `write` | Change data, with human approval or a grant: `{"skill":"write","api":"jira","operation":"addComment","args":{...},"body":{...},"reason":"why"}`. Optional `idempotency_key`: a repeat returns the first result instead of running again. The answer says how it ran (approved by whom, under which grant, or automatically) | No |
@@ -367,6 +367,18 @@ The JSONL audit log is separate and always on.
   handed over at all: megabytes are no use to a model, and MCP clients and gateways on the
   way refuse them with errors that say nothing. The agent gets `too_large` with an
   **outline** instead (the fields, how many items a list has), and asks again with `select`.
+- **An answer in another form than JSON.** GitHub answers a file as JSON with the content
+  base64-encoded, which a model cannot read, and as plain text when asked for it. `execute`
+  takes `accept` for that: one media type, sent as the request's `Accept` header in place of
+  `application/json` (`"accept": "application/vnd.github.raw"` for a file's text,
+  `application/vnd.github.diff` for a pull request as a diff). The answer is then that text;
+  one that says it is JSON is read as JSON as always. The media type belongs to the call and
+  not to the registry entry, so an entry rewritten from a newer description of the API does
+  not lose it. Only a media type gets into the header (a list of types, a line break or
+  anything else is refused before the call), it is in the audit record of the call, and an
+  answer in a form the caller chose is not held against the operation when librarian
+  [watches for changes](#apis-without-a-spec-and-apis-that-change). Reads only: writes,
+  plans and `fetch` ask for JSON.
 - **Glossary.** Registry entries can declare `discovery` reads that teach instance-specific
   names, e.g. Jira's `/field` maps `customfield_10020` to "Sprint". They run after a credential
   is approved (or `librarian discover <api>`), and the planner sees the relevant entries.
@@ -462,6 +474,11 @@ APIs fail in ways an agent cannot act on by itself. librarian turns each into so
 - **An answer is passed on as data only if everything after librarian can handle it.** JSON
   nested deeper than 100 levels, cut off, or not parseable arrives as text; `NaN` and
   `Infinity`, which are not JSON, become `null`.
+- **What is not text is not handed over.** An image, an archive or a font read as text is
+  noise by the megabyte, and a model that asks for files will ask for one sooner or later. A
+  read answered with something that holds a NUL byte comes back without `data` and says so:
+  *"The answer is not text (image/png, 34,112 bytes), so it is not passed on: librarian hands
+  over JSON and text."*
 - **A credential the API sends back is removed** from the answer (`[redacted]`) before it
   reaches the agent, a model, the audit trail or the stored result of a write.
 - **A write always ends.** Once librarian has taken an approved write to send it, its approval

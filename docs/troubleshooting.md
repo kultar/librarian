@@ -38,6 +38,21 @@ exceeded the 1048576 byte limit"), and agentgateway holds at most 2 MiB of an MC
 ("failed to send message"). To allow more, raise the setting together with those limits
 (agentgateway: `frontendPolicies.http.maxBufferSize`). A2A answers are not affected.
 
+**A file from GitHub arrives base64-encoded, and the agent cannot read it.**
+That is how GitHub's JSON holds a file. Ask for the file as text: `execute` with
+`"accept": "application/vnd.github.raw"` (and `application/vnd.github.diff` for a pull request
+or a commit as a diff). `accept` takes one media type and sends it as the request's `Accept`
+header in place of `application/json`. Do not add an `Accept` parameter to the operation in
+the registry for this: an entry learned from a spec is rewritten when the spec changes.
+An API that does not have the media type says so in its own words (GitHub: HTTP 415,
+"Unsupported 'Accept' header").
+
+**`execute` answers "The answer is not text ...", with no data.**
+The API answered with something that is not text: an image, an archive, a font (librarian
+goes by a NUL byte in the answer, which text does not hold). Read as text it would be
+unreadable, by the megabyte, so it is not passed on; the message names its type and size. If
+the API can give the same thing as text, ask for that with `accept`.
+
 **`capabilities` lists fewer operations than an API has, and the answer has a `note`.**
 The answer would have been larger than `capabilities_max_bytes` (16,000 bytes of JSON), so
 its lists of operations were cut: `capabilities` is the first thing an agent asks, all of it

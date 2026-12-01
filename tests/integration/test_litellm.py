@@ -85,6 +85,21 @@ async def test_mcp_through_the_gateway() -> None:
         assert data["data"] == {"headers": {"Authorization": ["Bearer [redacted]"]}}
         assert data["provenance"]["caller"] == "litellm-gateway"
 
+        # `accept` passes the gateway like any other argument: the test API says which
+        # form of the answer it was asked for.
+        other_form = await session.call_tool(
+            "librarian-execute",
+            {
+                "api": "echo",
+                "operation": "getAnything",
+                "args": {"key": "PAY-1"},
+                "accept": "text/plain",
+                "select": ["headers.Accept"],
+            },
+        )
+        asked: dict[str, Any] = other_form.structured_content  # type: ignore[assignment]
+        assert asked["data"] == {"headers": {"Accept": ["text/plain"]}}
+
         written = await session.call_tool(
             "librarian-write",
             {

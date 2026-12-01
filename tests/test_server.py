@@ -340,6 +340,31 @@ async def test_execute_select_over_a2a(
     assert outcome.data[-1]["data"] == {"key": "ABC-1", "fields": {"summary": "s"}}
 
 
+async def test_execute_accept_over_a2a(
+    librarian: Librarian, http: httpx.AsyncClient, router: Router, secrets_store: FileSecretStore
+) -> None:
+    raw = "application/vnd.github.raw"
+    await secrets_store.put("tracker/readonly", "tok")
+    router.add(
+        "GET",
+        f"{BASE}/v1/me",
+        lambda r: httpx.Response(200, text="# librarian\n", headers={"content-type": raw}),
+    )
+    read = {"skill": "execute", "api": "tracker", "operation": "whoami"}
+    outcome = await send(librarian, http, [new_data_part({**read, "accept": raw})])
+    assert outcome.data[-1]["data"] == "# librarian\n"
+    assert router.requests[-1].headers.get_list("accept") == [raw]
+    described = next(s for s in build_agent_card(librarian).skills if s.id == "execute")
+    assert '"accept"' in described.description and raw in described.description
+
+    refused = await send(
+        librarian, http, [new_data_part({**read, "accept": "text/plain, application/json"})]
+    )
+    assert refused.final == TaskState.TASK_STATE_FAILED
+    assert any("invalid media type" in text for text in refused.texts)
+    assert len(router.requests) == 1  # what was refused was never sent
+
+
 async def test_write_end_to_end_over_a2a(
     librarian: Librarian, router: Router, secrets_store: FileSecretStore
 ) -> None:

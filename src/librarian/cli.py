@@ -141,6 +141,10 @@ def call(
         list[str] | None,
         typer.Option("--select", "-s", help="Keep only this dotted path (repeatable)"),
     ] = None,
+    accept: Annotated[
+        str | None,
+        typer.Option(help="Ask the API for this media type in place of JSON"),
+    ] = None,
     config: ConfigOption = None,
 ) -> None:
     """Run one read operation locally (same policy as the server)."""
@@ -156,7 +160,12 @@ def call(
         await librarian.start()  # registry incl. learned APIs (database), durable state
         try:
             request = CallRequest(
-                api=api, operation=operation, args=dict(args), max_pages=pages, select=select or []
+                api=api,
+                operation=operation,
+                args=dict(args),
+                max_pages=pages,
+                select=select or [],
+                accept=accept,
             )
             result = await librarian.executor.execute(request, Caller(agent="cli"))
         finally:

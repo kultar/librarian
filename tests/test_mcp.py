@@ -323,6 +323,37 @@ async def test_execute_with_select(
     assert result["provenance"]["caller"] == "agent-a"
 
 
+async def test_execute_asks_the_api_for_another_form_with_accept(
+    connect: Connect, router: Router, secrets_store: FileSecretStore
+) -> None:
+    """A file from GitHub is base64 inside JSON unless it is asked for as text. An agent
+    learns the argument from the tool's own description, so that is where it is said."""
+    raw = "application/vnd.github.raw"
+    await secrets_store.put("tracker/readonly", "tok")
+    router.add(
+        "GET",
+        f"{BASE}/v1/me",
+        lambda r: httpx.Response(200, text="# librarian\n", headers={"content-type": raw}),
+    )
+    read = {"api": "tracker", "operation": "whoami"}
+    async with connect() as session:
+        execute = next(t for t in (await session.list_tools()).tools if t.name == "execute")
+        asked = data(await session.call_tool("execute", {**read, "accept": raw}))
+        unused = data(await session.call_tool("execute", {**read, "accept": ""}))
+        refused = await session.call_tool(
+            "execute", {**read, "accept": "text/plain\r\nX-Injected: 1"}
+        )
+    said = " ".join((execute.description or "").split())
+    assert "accept" in execute.input_schema["properties"]
+    assert "`accept`" in said and raw in said
+    assert (asked["status"], asked["data"], asked["content_type"]) == ("ok", "# librarian\n", raw)
+    assert unused["status"] == "ok"
+    assert refused.is_error and "invalid media type" in str(refused.content)
+    # Two requests reached the API: what was refused was never sent.
+    assert [r.headers.get_list("accept") for r in router.requests] == [[raw], ["application/json"]]
+    assert all("x-injected" not in r.headers for r in router.requests)
+
+
 async def test_an_answer_too_large_for_one_tool_result_comes_back_as_its_outline(
     connect: Connect, librarian: Librarian, router: Router, secrets_store: FileSecretStore
 ) -> None:

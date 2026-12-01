@@ -121,3 +121,34 @@ def test_registry_restore_rebuilds_an_empty_database_from_the_record(
     use_record = False
     none = runner.invoke(app, ["registry", "restore"])
     assert none.exit_code == 1 and "no external record is configured" in none.output
+
+
+def test_call_asks_for_another_form_with_accept(
+    state: Path, router: Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`librarian call` is the way to try a read by hand: it takes what `execute` takes."""
+    import json
+
+    import httpx
+
+    from librarian.service import Librarian
+
+    def on_the_test_api(settings: object) -> Librarian:
+        return replica(state, router)
+
+    raw = "application/vnd.github.raw"
+    asyncio.run(replica(state, router).secrets.put("tracker/readonly", "r"))
+    monkeypatch.setattr("librarian.cli.Librarian", on_the_test_api)
+    router.add(
+        "GET",
+        "https://api.example.test/v1/me",
+        lambda r: httpx.Response(200, text="# librarian\n", headers={"content-type": raw}),
+    )
+    runner = CliRunner()
+    done = runner.invoke(app, ["call", "tracker", "whoami", "--accept", raw])
+    assert done.exit_code == 0, done.output
+    assert json.loads(done.output)["data"] == "# librarian\n"
+    assert router.requests[-1].headers.get_list("accept") == [raw]
+    plain = runner.invoke(app, ["call", "tracker", "whoami"])
+    assert plain.exit_code == 0, plain.output
+    assert router.requests[-1].headers.get_list("accept") == ["application/json"]

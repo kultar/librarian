@@ -30,6 +30,12 @@ with where it came from. What it refuses, you cannot get another way, and should
      `outline` shows its fields and how many items its lists have. Call `execute` again with
      `select` for the fields you need, or with arguments that narrow the request.
    - More than one page: `max_pages` (up to 20).
+   - Where an API can give the answer in another form than JSON, ask for it with `accept`,
+     one media type. GitHub holds a file base64-encoded in its JSON, which is no use to you:
+     `"accept": "application/vnd.github.raw"` gives the file as text, and
+     `application/vnd.github.diff` a pull request or a commit as a diff. `data` is then that
+     text. Leave `accept` out when JSON is what you want. An answer that is not text (an
+     image) is not handed over: `error` says what it was.
 3. `fetch`, where you have it, answers a request in plain language by making the reads itself.
    It is slower than `execute`; use it when you do not know which operations to call.
 

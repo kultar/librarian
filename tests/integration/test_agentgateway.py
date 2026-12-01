@@ -185,6 +185,12 @@ async def test_mcp_through_the_gateway_with_the_agents_own_key() -> None:
         # its own key for that API, never the agent's, and the agent does not get to see it.
         assert read["data"] == {"headers": {"Authorization": ["Bearer [redacted]"]}}
         assert read["provenance"]["caller"] == "release-notes"
+        # `accept` passes the gateway like any other argument: the test API says which
+        # form of the answer it was asked for.
+        other_form = {**READ, "accept": "text/plain", "select": ["headers.Accept"]}
+        assert (await told(session, "execute", other_form))["data"] == {
+            "headers": {"Accept": ["text/plain"]}
+        }
 
         asked = await told(
             session,

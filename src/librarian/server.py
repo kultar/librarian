@@ -98,7 +98,9 @@ def build_agent_card(librarian: Librarian, *, require_auth: bool | None = None) 
             description=(
                 "Run one read-only operation on a registered API. Deterministic: no LLM. "
                 'Send a data part: {"skill":"execute","api":"jira","operation":"getIssue",'
-                '"args":{"issueIdOrKey":"ABC-1"}}.'
+                '"args":{"issueIdOrKey":"ABC-1"}}. Optional: "select" (dotted paths to keep), '
+                '"max_pages", and "accept" (one media type to ask the API for in place of '
+                'JSON, e.g. "application/vnd.github.raw" for a file as text).'
             ),
             tags=["api", "read-only", "deterministic"],
             examples=['{"skill":"execute","api":"github","operation":"repos_get","args":{}}'],
@@ -365,7 +367,7 @@ class LibrarianExecutor(AgentExecutor):
             request = CallRequest.model_validate(
                 {
                     k: command[k]
-                    for k in ("api", "operation", "args", "body", "max_pages", "select")
+                    for k in ("api", "operation", "args", "body", "max_pages", "select", "accept")
                     if k in command
                 }
             )

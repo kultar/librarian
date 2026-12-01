@@ -248,7 +248,7 @@ class Executor:
         cred = await self._credential(entry, op, request.args, declared, stored, caller)
         secret = cred.secret
         started = time.monotonic()
-        url, headers, query = _build_request(entry, op, request.args)
+        url, headers, query = _build_request(entry, op, request.args, request.accept)
         secret_query = _auth_query(entry, secret, cred.auth)
         _apply_auth_headers(entry, secret, headers, cred.auth)
         echoes = cred.echoes
@@ -256,6 +256,7 @@ class Executor:
         pages: list[Any] = []
         total_bytes = 0
         truncated = False
+        not_text: str | None = None
         status_code = 0
         content_type = ""
         paging = entry.pagination_for(op)
@@ -298,6 +299,11 @@ class Executor:
             content_type = response.headers.get("content-type", "")
             total_bytes += len(body)
             truncated = truncated or cut
+            if _BINARY in body:
+                # An image, an archive, a font: read as text it is noise, by the
+                # megabyte. Say what it is in place of handing it over.
+                not_text = _not_text(content_type, len(body), cut)
+                break
             # Nothing below (the caller, a model, the audit trail, what is remembered
             # about the API) may see the credential, even if the API sent it back.
             page = _scrub(_decode(body, content_type, cut), echoes, cut=cut)
@@ -330,12 +336,14 @@ class Executor:
             next_url = url
 
         ok = 200 <= status_code < 300
-        data = _merge_pages(pages, paging.items_path)
+        data = _merge_pages(pages, paging.items_path) if not_text is None else None
+        # An answer in a form the caller chose says nothing about the fields this
+        # operation answers with: it is not learned as their baseline, and not held
+        # against it as a change of the API.
+        seen = None if truncated or request.accept else data
         # Record what happened before computing warnings, so a first success counts.
         try:
-            await self.observations.observe(
-                entry, op, status_code, data if not truncated else None, last_headers
-            )
+            await self.observations.observe(entry, op, status_code, seen, last_headers)
         except Exception:  # observing must never break a call
             log.exception("recording an observation for %s.%s failed", entry.id, op.id)
         provenance = Provenance(
@@ -359,6 +367,8 @@ class Executor:
         )
         refusal, refusal_detail = _refusal(entry, status_code, response_headers, data, secret)
         extra: dict[str, Any] = {"pages": page_count, "truncated": truncated}
+        if request.accept:
+            extra["accept"] = request.accept
         if cred.note:
             extra["credential"] = cred.note
         if status_code >= 400:
@@ -433,6 +443,8 @@ class Executor:
             # Rate limited, SAML, or the credential works but may not see this resource.
             # A new key would not help, so tell the caller instead of paging an approver.
             error = refusal
+        if not_text is not None and error is None:
+            error = not_text
         if request.select:
             data = select(data, request.select)
         return CallResult(
@@ -1097,11 +1109,11 @@ def _refusal(
 
 
 def _build_request(
-    entry: ApiEntry, op: Operation, args: dict[str, ArgValue]
+    entry: ApiEntry, op: Operation, args: dict[str, ArgValue], accept: str | None = None
 ) -> tuple[str, dict[str, str], dict[str, ArgValue]]:
     path = op.path
     query: dict[str, ArgValue] = {}
-    headers: dict[str, str] = {"Accept": "application/json"}
+    headers: dict[str, str] = {}
     for param in op.parameters:
         if param.name not in args:
             continue
@@ -1115,6 +1127,15 @@ def _build_request(
             headers[param.name] = (
                 ",".join(map(str, value)) if isinstance(value, list) else str(value)
             )
+    # One Accept header, whatever case an operation writes its own in: the media type
+    # the caller asked for with `accept`, else what an argument of the operation gave,
+    # else JSON.
+    own = [name for name in headers if name.lower() == "accept"]
+    if accept is not None:
+        for name in own:
+            del headers[name]
+    if accept is not None or not own:
+        headers["Accept"] = accept or "application/json"
     url = entry.base_url + path
     _assert_same_origin(entry, url)
     return url, headers, query
@@ -1189,6 +1210,21 @@ async def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, boo
 # parser does.
 MAX_DEPTH = 100
 _HALF_PAIR = re.compile("[\ud800-\udfff]")
+
+
+# What text does not hold and nearly every other kind of file does, early on.
+_BINARY = b"\x00"
+
+
+def _not_text(content_type: str, size: int, cut: bool) -> str:
+    """What a caller is told in place of an answer that is not text."""
+    kind = content_type.split(";")[0].strip() or "no content type given"
+    amount = f"more than {size:,}" if cut else f"{size:,}"
+    return (
+        f"The answer is not text ({kind}, {amount} bytes), so it is not passed on: "
+        "librarian hands over JSON and text. If the API can give this as text, ask for "
+        "that media type with `accept`."
+    )
 
 
 def _decode(body: bytes, content_type: str, truncated: bool) -> Any:

@@ -59,7 +59,8 @@ Typical flow: `capabilities` (optionally with a query, or with `api` for one API
 operations, or with `api` and `operation` for all that one operation takes) to see which
 APIs and operations exist -> `execute` to run a read operation
 (use `select` to keep only the fields you need; an answer too large to hand over comes
-back as `too_large` with an outline of its fields) -> `write` to request a change, then
+back as `too_large` with an outline of its fields; `accept` asks the API for another
+form than JSON, such as a file's text) -> `write` to request a change, then
 `write_status` until it is executed (with `wait_seconds` it waits for the decision, so
 you need not ask again and again).
 A change that takes several writes (create a blob, a tree, a commit, a branch, a pull
@@ -162,13 +163,16 @@ def build_mcp(librarian: Librarian) -> MCPServer:
         args: dict[str, ArgValue] | None = None,
         select: list[str] | None = None,
         max_pages: int = 1,
+        accept: str | None = None,
     ) -> dict[str, Any]:
         """Run one read operation. `select` keeps only these dotted paths (lists are
         traversed: ["issues.key", "issues.fields.summary"]). Returns the data plus
         provenance, or `credential_pending` if a human must first provide access. An
         answer too large for one tool result comes back as `too_large` with an `outline`
         of its fields instead of the data: call again with `select` for the fields you
-        need."""
+        need. `accept` asks the API for one other media type than JSON, where it has
+        one: GitHub gives a file as text for "application/vnd.github.raw", where JSON
+        holds it base64-encoded. The data is then that text. Leave it out otherwise."""
         try:
             request = CallRequest(
                 api=api,
@@ -176,6 +180,7 @@ def build_mcp(librarian: Librarian) -> MCPServer:
                 args=args or {},
                 select=select or [],
                 max_pages=max(1, min(max_pages, 20)),
+                accept=accept,
             )
             result = await librarian.execute(request, _caller(ctx), wait_for_credential=False)
         except CredentialPending as pending:

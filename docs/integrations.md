@@ -58,8 +58,9 @@ left out, and `execute` answers `too_large` with an outline past `mcp_max_result
 [`skills/librarian`](../skills/librarian/SKILL.md) is an
 [Agent Skill](https://agentskills.io): a `SKILL.md` an agent reads when a task calls for it.
 It says what the tool descriptions have no room for: how to ask only for the fields needed,
-what to do with `too_large`, how to give a reason an approver can judge, how to wait for the
-decision instead of asking again, and that a refusal is a decision and not an obstacle. Copy
+or for a file as text where an API's JSON holds it encoded, what to do with `too_large`, how
+to give a reason an approver can judge, how to wait for the decision instead of asking again,
+and that a refusal is a decision and not an obstacle. Copy
 the folder to where your harness looks for skills. It is also in librarian's image, at
 `/skills/librarian`, for platforms that take skills from an image (kagent: below).
 
