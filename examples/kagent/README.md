@@ -79,7 +79,7 @@ These are the lines that give a kagent Agent librarian:
       skills:                         # optional: how to use the tools well
         - name: librarian
           source:
-            oci: ghcr.io/kultar/librarian@sha256:84a51695...
+            oci: ghcr.io/kultar/librarian@sha256:919938c8...
             path: skills/librarian
 ```
 
@@ -193,16 +193,18 @@ kubectl delete namespace librarian
 ## How this is tested
 
 By hand. No automated run covers it, because it needs a cluster with Agent Substrate and a
-key for a model. It was last run from an empty kind cluster on 2026-11-17, from a clone of
-the `v0.23.2` tag with librarian 0.23.2 as published, kagent 1.0.1 (Agent Substrate 1.0.0),
-kind 0.33 and Kubernetes 1.37.0: about a minute for the cluster, three for kagent, a minute
-for steps 1 and 2, and seconds for each question. Each step on this page was run, the
-clean-up included. In nine writes asked for that day the agent sent the body the API takes
-and waited for the approval every time.
+key for a model. It was last run from an empty kind cluster on 2026-12-01, from a clone of
+the `v0.24.0` tag with librarian 0.24.0 as published, kagent 1.0.1 (Agent Substrate 1.0.0),
+kind 0.33 and Kubernetes 1.37.0: under a minute for the cluster, three for kagent, a minute
+and a half for steps 1 and 2, and seconds for each question. Each step on this page was run,
+the clean-up included. In the four writes asked for that day the agent sent the body the API
+takes, and both times an approval came while it could wait, it waited for it. With GitHub's
+API learned from GitHub's own description, it was also asked six times to read a source
+file: each time it asked librarian for the file as text (`accept`), not as base64 in JSON.
 [How kagent support is tested](../../docs/integrations.md#how-this-is-tested) says what runs
 with every commit and what does not.
 
-The clip on this page and the video on the site were recorded the same day, on a build of
+The clip on this page and the video on the site were recorded on 2026-11-17, on a build of
 what was then released as 0.23.2. Nothing in them is re-enacted: the terminal is
 drawn from what a real shell printed, and the browser is a headless Chrome on librarian's
 own pages, clicked with real input events (the pointer is drawn in, because a headless
