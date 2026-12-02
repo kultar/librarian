@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.23)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.24)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.23.2
+docker pull ghcr.io/kultar/librarian:0.24.0
 ```
 
 ### What happens on a request
@@ -1407,6 +1407,12 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   five minutes, the docs show a recording of a real run, and
   [In the stack you already run](#in-the-stack-you-already-run) says for each way in what
   you add, what to run and how it is tested
+- **v0.24**: an answer in the form an agent can use. `execute` takes `accept`, one media
+  type sent in place of `application/json`: a file from GitHub arrives as text instead of
+  base64 inside JSON, a pull request as a diff. It is an argument of the call, so an entry
+  rewritten from a newer description of the API does not lose it. An answer that is not
+  text (an image, an archive) is no longer passed on as unreadable characters: the agent
+  is told its type and size
 
 ### Next
 
