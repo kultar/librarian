@@ -286,10 +286,12 @@ async def test_requests_and_declines_survive_restart(tmp_path: Any, router: Rout
     await third.start()
     with pytest.raises(PolicyDenied, match="declined"):
         await third.write(RENAME, KIM)
-    # the decline lapses: asking is possible again
+    # the decline lapses: asking is possible again. It lapsed a day ago, not a second:
+    # a clock that is set back a few seconds in the middle of the test (a virtual machine
+    # being put right against its host does that) would make a second not yet over.
     declined = third.enablement.declined_for("tracker", "renameProject")
     assert declined is not None
-    declined.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    declined.expires_at = datetime.now(UTC) - timedelta(days=1)
     await third.enablement._save(declined)  # pyright: ignore[reportPrivateUsage]
     await third.enablement.sweep()
     assert third.enablement.declined_for("tracker", "renameProject") is None
