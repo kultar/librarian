@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -299,7 +299,14 @@ class StateStore:
                     row = bumped.first()
                     if row is not None:
                         return int(row[0])
-                    await conn.execute(delete(rate_limits).where(rate_limits.c.key == key))
+                    # The key's earlier windows go; never this window's own row. Another
+                    # replica may have opened it since the lines above looked: taking
+                    # that row away here would lose its count.
+                    await conn.execute(
+                        delete(rate_limits)
+                        .where(rate_limits.c.key == key)
+                        .where(rate_limits.c.window != window)
+                    )
                     await conn.execute(
                         insert(rate_limits).values(key=key, window=window, count=1, updated_at=now)
                     )
@@ -308,20 +315,63 @@ class StateStore:
                 continue
         return 1_000_000  # could not count: fail closed
 
-    async def prune_rate_limits(self, before_window: int) -> None:
+    async def hits(self, keys: Sequence[str]) -> dict[str, tuple[int, int]]:
+        """The window and the count kept for each of these keys, for those that have
+        one. Counts nothing."""
+        found: dict[str, tuple[int, int]] = {}
+        names = list(dict.fromkeys(keys))
+        async with self.engine.connect() as conn:
+            for start in range(0, len(names), 500):
+                rows = await conn.execute(
+                    select(rate_limits.c.key, rate_limits.c.window, rate_limits.c.count).where(
+                        rate_limits.c.key.in_(names[start : start + 500])
+                    )
+                )
+                for key, window, count in rows:
+                    found[str(key)] = (int(window), int(count))
+        return found
+
+    async def prune_rate_limits(self, before_window: int, prefix: str) -> None:
+        """Drop the windows before `before_window` of the keys that start with `prefix`.
+
+        Only those: this table also counts what is not counted by the minute (automatic
+        writes by the day, the uses of a grant), under keys of their own. Their windows
+        are far smaller numbers than a minute's, and tidying up after a rate limit must
+        not take them along."""
         async with self.engine.begin() as conn:
-            await conn.execute(delete(rate_limits).where(rate_limits.c.window < before_window))
+            await conn.execute(
+                delete(rate_limits)
+                .where(rate_limits.c.window < before_window)
+                .where(rate_limits.c.key.startswith(prefix, autoescape=True))
+            )
 
     async def save_doc(self, kind: str, doc_id: str, state: str, data: str) -> None:
-        async with self.engine.begin() as conn:
-            await conn.execute(
-                delete(documents).where(documents.c.kind == kind).where(documents.c.id == doc_id)
-            )
-            await conn.execute(
-                insert(documents).values(
-                    kind=kind, id=doc_id, state=state, data=data, updated_at=datetime.now(UTC)
-                )
-            )
+        """Write a document, whether or not it exists. The last to write it wins.
+
+        Two replicas may save the same document at the same moment. Each then finds no
+        row to change and adds one, and the second to do so is refused by the database:
+        it tries again, and writes over the row that is there now."""
+        now = datetime.now(UTC)
+        for attempt in range(3):
+            try:
+                async with self.engine.begin() as conn:
+                    changed = await conn.execute(
+                        update(documents)
+                        .where(documents.c.kind == kind)
+                        .where(documents.c.id == doc_id)
+                        .values(state=state, data=data, updated_at=now)
+                    )
+                    if changed.rowcount:
+                        return
+                    await conn.execute(
+                        insert(documents).values(
+                            kind=kind, id=doc_id, state=state, data=data, updated_at=now
+                        )
+                    )
+                    return
+            except IntegrityError:
+                if attempt == 2:
+                    raise
 
     async def create_doc_if_absent(self, kind: str, doc_id: str, state: str, data: str) -> bool:
         """Insert a document unless it exists. True if this call created it."""

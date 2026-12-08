@@ -222,7 +222,7 @@ async def test_shared_rate_limit_is_one_limit_across_replicas(tmp_path: Path) ->
     writes = SharedRateLimiter(1, store, "write")
     assert await writes.allow("agent", "api", now=61)  # reads and writes count apart
     assert not await writes.allow("agent", "api", now=62)
-    await store.prune_rate_limits(before_window=1)  # drops the first minute's rows
+    await store.prune_rate_limits(before_window=1, prefix="read:")  # the first minute's reads
     assert await replica_a.allow("agent", "api", now=62)  # still within 2 in minute 1
     assert not await replica_a.allow("agent", "api", now=63)
     engine = PolicyEngine(

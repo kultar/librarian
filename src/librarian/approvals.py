@@ -6,16 +6,23 @@ operation, pinned argument values). Grants come from "approve and allow similar"
 on the approval page, or from operator config (for autonomous agents).
 
 Agents never approve anything: approvals come only from the approval page.
+
+With a database, several replicas share all of it, and none trusts its own memory of
+it: a grant is read from the database when a write asks for one, its uses are counted
+there, and a revoke is written so that no replica's older copy can undo it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
+import json
 import logging
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
@@ -140,6 +147,42 @@ class Grant(BaseModel):
         )
 
 
+# Which approval waits for a request, by the request's fingerprint: across replicas there
+# is one (document kind; the state is the first 16 characters of that approval's id).
+WAITING = "approval-open"
+
+
+def _kept_as(grant: Grant) -> str:
+    """The name under which the database keeps what it knows of a grant.
+
+    A grant an approver made: its id. A grant from the config file: what it allows, not
+    where it stands in the file (its id, `config-<position>`). So it keeps its revoke
+    and the day's count when the list around it changes, and declared anew with other
+    bounds it is another grant, with neither."""
+    if grant.source == "approval":
+        return grant.id
+    allows = json.dumps(
+        [
+            grant.agent,
+            grant.principal,
+            grant.api,
+            grant.operation,
+            sorted(grant.pinned_args.items()),
+            grant.max_uses_per_day,
+        ]
+    )
+    return "config:" + hashlib.sha256(allows.encode()).hexdigest()[:40]
+
+
+def _uses_key(grant: Grant) -> str:
+    """Where the uses of a grant are counted, for all replicas together."""
+    return f"grant:{_kept_as(grant)}"
+
+
+def _day_key(grant: Grant) -> str:
+    return f"grant-day:{_kept_as(grant)}"
+
+
 def _arg_text(value: ArgValue | None) -> str | None:
     if value is None:
         return None
@@ -179,11 +222,14 @@ def _interrupted_plan(approval: WriteApproval) -> tuple[ApprovalState, str]:
 
 class ApprovalStore(Protocol):
     async def save_doc(self, kind: str, doc_id: str, state: str, data: str) -> None: ...
+    async def create_doc_if_absent(self, kind: str, doc_id: str, state: str, data: str) -> bool: ...
     async def transition_doc(
         self, kind: str, doc_id: str, from_state: str, to_state: str, data: str
     ) -> bool: ...
     async def get_doc(self, kind: str, doc_id: str) -> str | None: ...
     async def list_docs(self, kind: str, state: str | None = None) -> list[str]: ...
+    async def count_hit(self, key: str, window: int) -> int: ...
+    async def hits(self, keys: Sequence[str]) -> dict[str, tuple[int, int]]: ...
 
 
 class WriteNotifier(Protocol):
@@ -237,7 +283,13 @@ class ApprovalBroker:
         # of the database until it is finished, and is not replaced by what is read back.
         self._running: set[str] = set()
         self._events: dict[str, asyncio.Event] = {}
+        # The grants as last read from the database (`refresh_grants`), and those of
+        # this replica's config file. Never the place a decision is made from without
+        # reading again: another replica may have made, changed or revoked one.
         self._grants: dict[str, Grant] = {g.id: g for g in (config_grants or [])}
+        # Uses that versions before 0.24.1 counted in a grant's own record, by grant id.
+        # They stay there, and what is counted since (beside the record) comes on top.
+        self._counted_before: dict[str, int] = {}
         self._lock = asyncio.Lock()
 
     def set_signing_key(self, key: bytes) -> None:
@@ -253,9 +305,68 @@ class ApprovalBroker:
                 approval = WriteApproval.model_validate_json(data)
                 self._approvals[approval.id] = approval
                 self._events.setdefault(approval.id, asyncio.Event())
+        await self.refresh_grants()
+
+    async def refresh(self) -> None:
+        """What other replicas know and this one may not: the writes and plans waiting
+        for a person, and the grants. The console lists both."""
+        await self.refresh_pending()
+        await self.refresh_grants()
+
+    async def refresh_pending(self) -> None:
+        """Pick up the approvals opened through other replicas, and what was decided
+        there about the ones this replica still has as waiting."""
+        if self.store is None:
+            return
+        waiting: set[str] = set()
+        for data in await self.store.list_docs("approval", ApprovalState.PENDING.value):
+            stored = WriteApproval.model_validate_json(data)
+            waiting.add(stored.id)
+            if stored.id not in self._approvals:
+                self._approvals[stored.id] = stored
+                self._events.setdefault(stored.id, asyncio.Event())
+        for approval in list(self._approvals.values()):
+            if approval.state is ApprovalState.PENDING and approval.id not in waiting:
+                await self.load(approval.id)  # decided through another replica
+
+    async def refresh_grants(self) -> None:
+        """Read the grants again from the database, with how often each has been used:
+        one made, changed or revoked through another replica is known here from then on.
+
+        Grants from the config file stay as this replica's config has them. Of those
+        the database keeps one thing: that someone revoked it (see `revoke_grant`).
+        """
+        if self.store is None:
+            return
+        stored: dict[str, Grant] = {}
+        switched_off: set[str] = set()  # the config grants someone revoked
         for data in await self.store.list_docs("grant"):
             grant = Grant.model_validate_json(data)
-            self._grants.setdefault(grant.id, grant)
+            if grant.source == "approval":
+                stored[grant.id] = grant
+            elif grant.revoked:
+                switched_off.add(_kept_as(grant))
+        grants = {g.id: g for g in self._grants.values() if g.source == "config"}
+        for grant in grants.values():
+            grant.revoked = _kept_as(grant) in switched_off
+        before = {grant.id: grant.uses for grant in stored.values()}
+        grants.update(stored)
+        counted = await self.store.hits(
+            [key for grant in grants.values() for key in (_uses_key(grant), _day_key(grant))]
+        )
+        today = datetime.now(UTC).date()
+        for grant in grants.values():
+            uses = before.get(grant.id, 0) + counted.get(_uses_key(grant), (0, 0))[1]
+            day, used = counted.get(_day_key(grant), (0, 0))
+            used = used if day == today.toordinal() else 0
+            # A count runs past its cap when the grant is asked for after it is used up.
+            grant.uses = uses if grant.max_uses is None else min(uses, grant.max_uses)
+            grant.uses_today = (
+                used if grant.max_uses_per_day is None else min(used, grant.max_uses_per_day)
+            )
+            grant.day = today.isoformat()
+        self._counted_before = before
+        self._grants = grants
 
     async def _save(self, approval: WriteApproval) -> None:
         if self.store is not None:
@@ -263,10 +374,32 @@ class ApprovalBroker:
                 "approval", approval.id, approval.state.value, approval.model_dump_json()
             )
 
-    async def _save_grant(self, grant: Grant) -> None:
+    def _record(self, grant: Grant) -> str:
+        """A grant as the database keeps it. Its uses are not in it: they are counted
+        beside it (`_take_use`), so that using a grant never writes the grant, and a
+        replica's older copy can never replace a revoke or a new expiry."""
+        return grant.model_copy(
+            update={"uses": self._counted_before.get(grant.id, 0), "uses_today": 0, "day": ""}
+        ).model_dump_json()
+
+    async def add_grant(self, grant: Grant) -> Grant:
+        """Keep a new grant. With a database every replica honours it from its next
+        write on."""
+        self._grants[grant.id] = grant
         if self.store is not None and grant.source == "approval":
-            state = "revoked" if grant.revoked else "active"
-            await self.store.save_doc("grant", grant.id, state, grant.model_dump_json())
+            await self.store.save_doc("grant", grant.id, "active", self._record(grant))
+        return grant
+
+    async def _change_grant(self, grant: Grant) -> None:
+        """Write a change to an active grant. Never onto a revoked one: a grant revoked
+        through another replica a moment ago stays revoked."""
+        if self.store is None or grant.source != "approval":
+            return
+        if not await self.store.transition_doc(
+            "grant", grant.id, "active", "active", self._record(grant)
+        ):
+            await self.refresh_grants()
+            raise ApprovalError("this grant is no longer active")
 
     async def load(self, approval_id: str) -> WriteApproval | None:
         """The approval as the database has it now (another replica may have decided or
@@ -305,16 +438,49 @@ class ApprovalBroker:
         )
 
     def find_grant(self, request: WriteRequest, caller: Caller) -> Grant | None:
+        """The grant that covers this write, as far as this replica knows since it last
+        read them. To run a write under a grant, `take_grant`."""
         now = datetime.now(UTC)
         return next((g for g in self.grants() if g.matches(request, caller, now)), None)
 
-    async def use_grant(self, grant: Grant) -> None:
-        today = date.today().isoformat()
-        if grant.day != today:
-            grant.day, grant.uses_today = today, 0
-        grant.uses += 1
-        grant.uses_today += 1
-        await self._save_grant(grant)
+    async def take_grant(self, request: WriteRequest, caller: Caller) -> Grant | None:
+        """The grant this write may run under, with one use of it taken. None: a person
+        has to decide.
+
+        The grants are read from the database for this: one made through another replica
+        counts at once, and so does a revoke."""
+        await self.refresh_grants()
+        now = datetime.now(UTC)
+        for grant in self.grants():
+            if grant.matches(request, caller, now) and await self._take_use(grant, now):
+                return grant
+        return None
+
+    async def _take_use(self, grant: Grant, now: datetime) -> bool:
+        """Count one use of this grant. False: it has none left (today, or at all).
+
+        With a database the uses are counted there, one count for all replicas: two of
+        them cannot both take the last one. The day's cap is counted first, so that a
+        write refused for today does not use up one of the grant's uses in all."""
+        day = now.date()
+        if self.store is None:
+            if grant.day != day.isoformat():
+                grant.day, grant.uses_today = day.isoformat(), 0
+            grant.uses += 1
+            grant.uses_today += 1
+            return True  # `matches` saw that it has uses left, and nobody else counts
+        if grant.max_uses_per_day is not None:
+            used = await self.store.count_hit(_day_key(grant), day.toordinal())
+            if used > grant.max_uses_per_day:
+                return False
+            grant.day, grant.uses_today = day.isoformat(), used
+        uses = self._counted_before.get(grant.id, 0) + await self.store.count_hit(
+            _uses_key(grant), 0
+        )
+        if grant.max_uses is not None and uses > grant.max_uses:
+            return False
+        grant.uses = uses
+        return True
 
     def grant_expiry(self, days: int | None) -> datetime | None:
         """When a grant of `days` (None: until revoked) expires, within the ceiling."""
@@ -327,10 +493,9 @@ class ApprovalBroker:
         return None if days is None else datetime.now(UTC) + timedelta(days=days)
 
     async def _grant(self, grant_id: str) -> Grant:
+        """The grant as the database has it now, not as this replica last saw it."""
+        await self.refresh_grants()
         grant = self._grants.get(grant_id)
-        if grant is None and self.store is not None:
-            data = await self.store.get_doc("grant", grant_id)
-            grant = Grant.model_validate_json(data) if data else None
         if grant is None:
             raise ApprovalError(f"unknown grant {grant_id!r}")
         return grant
@@ -343,8 +508,7 @@ class ApprovalBroker:
         if not grant.usable(datetime.now(UTC)):
             raise ApprovalError("this grant is no longer active")
         grant.expires_at = self.grant_expiry(days)
-        self._grants[grant.id] = grant
-        await self._save_grant(grant)
+        await self._change_grant(grant)
         await self.audit.record(
             AuditEvent(
                 event="grant_adjusted",
@@ -365,8 +529,7 @@ class ApprovalBroker:
         if grant.source == "config":
             raise ApprovalError("this grant comes from the config file; change it there")
         grant.notify_owner = on
-        self._grants[grant.id] = grant
-        await self._save_grant(grant)
+        await self._change_grant(grant)
         await self.audit.record(
             AuditEvent(
                 event="grant_adjusted",
@@ -380,10 +543,17 @@ class ApprovalBroker:
         return grant
 
     async def revoke_grant(self, grant_id: str, by: str) -> Grant:
+        """The kill switch. With a database it holds on every replica from its next
+        write on, and nothing a replica does afterwards takes it back.
+
+        A grant from the config file is revoked the same way: the database keeps that it
+        was, for as long as the config declares the same grant, wherever in the file.
+        Changed there in any way that changes what it allows, it is another grant and is
+        not revoked."""
         grant = await self._grant(grant_id)
         grant.revoked = True
-        self._grants[grant.id] = grant
-        await self._save_grant(grant)
+        if self.store is not None:
+            await self.store.save_doc("grant", _kept_as(grant), "revoked", self._record(grant))
         await self.audit.record(
             AuditEvent(
                 event="grant_revoked",
@@ -470,93 +640,117 @@ class ApprovalBroker:
     async def open(
         self, entry: ApiEntry, op: Operation, request: WriteRequest, caller: Caller
     ) -> WriteApproval:
-        fingerprint = request.fingerprint(caller)
+        approval = WriteApproval(
+            fingerprint=request.fingerprint(caller),
+            api=entry.id,
+            api_name=entry.name,
+            host=entry.host,
+            operation=op.id,
+            method=op.method,
+            path=op.path,
+            summary=op.summary,
+            request=request,
+            agent=caller.agent,
+            principal=caller.principal,
+            claimed_for=caller.claimed_for,
+            requesters=sorted(caller.requesters()),
+            rememberable=bool(op.rememberable),
+            expires_at=datetime.now(UTC) + self.expire_after,
+            channel=entry.owners.channel or self.default_channel,
+            approver_group=entry.owners.approver_group or self.default_approver_group,
+        )
+        return await self._open(approval, caller, {"args": request.args})
+
+    async def _open(
+        self, approval: WriteApproval, caller: Caller, extra: dict[str, Any]
+    ) -> WriteApproval:
+        """Put an approval in front of a person, unless the same request is waiting for
+        one already: then that approval is the answer, whichever replica was asked."""
         async with self._lock:
             existing = next(
                 (
                     a
                     for a in self._approvals.values()
-                    if a.fingerprint == fingerprint and a.state is ApprovalState.PENDING
+                    if a.fingerprint == approval.fingerprint and a.state is ApprovalState.PENDING
                 ),
                 None,
             )
             if existing is not None:
+                # As far as this replica knows. It may have been decided through another
+                # one a moment ago: then this is a new request.
+                existing = await self.load(existing.id)
+            if existing is None or existing.state is not ApprovalState.PENDING:
+                existing = await self._waiting_elsewhere(approval)
+            if existing is not None:
                 return existing
-            approval = WriteApproval(
-                fingerprint=fingerprint,
-                api=entry.id,
-                api_name=entry.name,
-                host=entry.host,
-                operation=op.id,
-                method=op.method,
-                path=op.path,
-                summary=op.summary,
-                request=request,
-                agent=caller.agent,
-                principal=caller.principal,
-                claimed_for=caller.claimed_for,
-                requesters=sorted(caller.requesters()),
-                rememberable=bool(op.rememberable),
-                expires_at=datetime.now(UTC) + self.expire_after,
-                channel=entry.owners.channel or self.default_channel,
-                approver_group=entry.owners.approver_group or self.default_approver_group,
-            )
             self._approvals[approval.id] = approval
             self._events[approval.id] = asyncio.Event()
             await self._save(approval)
             await self._remember_key(approval)
-        await self._announce(approval, caller, {"args": request.args})
+        await self._announce(approval, caller, extra)
         return approval
+
+    async def _waiting_elsewhere(self, approval: WriteApproval) -> WriteApproval | None:
+        """Across replicas one approval waits for a request. Take that place for this
+        approval (None), or return the one that has it.
+
+        The place is a document named by the request's fingerprint; only one replica can
+        create it, and only one can take it over from an approval that no longer waits.
+        Two replicas asked for the same write at the same moment therefore open one
+        approval between them, as one replica asked twice does."""
+        if self.store is None:
+            return None
+        mine = approval.id[:16]
+        if await self.store.create_doc_if_absent(WAITING, approval.fingerprint, mine, approval.id):
+            return None
+        for _ in range(4):
+            holder_id = await self.store.get_doc(WAITING, approval.fingerprint) or ""
+            holder: WriteApproval | None = None
+            for _ in range(10):
+                holder = await self.load(holder_id)
+                if holder is not None:
+                    break
+                await asyncio.sleep(0.05)  # its replica has the place and is saving it
+            if holder is not None and holder.state is ApprovalState.PENDING:
+                return holder
+            if await self.store.transition_doc(
+                WAITING, approval.fingerprint, holder_id[:16], mine, approval.id
+            ):
+                return None
+        return None  # the place changed hands four times while we looked: ask anyway
 
     async def open_plan(
         self, entry: ApiEntry, steps: list[PlannedStep], plan: PlanRequest, caller: Caller
     ) -> WriteApproval:
         """One approval for several writes, to be run in order once someone approves
         exactly these. It can only be approved as it is: never remembered as a grant."""
-        fingerprint = plan.fingerprint(caller)
-        async with self._lock:
-            existing = next(
-                (
-                    a
-                    for a in self._approvals.values()
-                    if a.fingerprint == fingerprint and a.state is ApprovalState.PENDING
-                ),
-                None,
-            )
-            if existing is not None:
-                return existing
-            names = ", ".join(step.operation for step in steps)
-            approval = WriteApproval(
-                fingerprint=fingerprint,
+        names = ", ".join(step.operation for step in steps)
+        approval = WriteApproval(
+            fingerprint=plan.fingerprint(caller),
+            api=entry.id,
+            api_name=entry.name,
+            host=entry.host,
+            operation="plan",
+            method="PLAN",
+            path=f"{len(steps)} writes in order",
+            summary=f"{len(steps)} writes in order: {names}"[:500],
+            request=WriteRequest(
                 api=entry.id,
-                api_name=entry.name,
-                host=entry.host,
                 operation="plan",
-                method="PLAN",
-                path=f"{len(steps)} writes in order",
-                summary=f"{len(steps)} writes in order: {names}"[:500],
-                request=WriteRequest(
-                    api=entry.id,
-                    operation="plan",
-                    reason=plan.reason,
-                    idempotency_key=plan.idempotency_key,
-                ),
-                agent=caller.agent,
-                principal=caller.principal,
-                claimed_for=caller.claimed_for,
-                requesters=sorted(caller.requesters()),
-                rememberable=False,
-                expires_at=datetime.now(UTC) + self.expire_after,
-                channel=entry.owners.channel or self.default_channel,
-                approver_group=entry.owners.approver_group or self.default_approver_group,
-                steps=steps,
-            )
-            self._approvals[approval.id] = approval
-            self._events[approval.id] = asyncio.Event()
-            await self._save(approval)
-            await self._remember_key(approval)
-        await self._announce(approval, caller, {"steps": [step.operation for step in steps]})
-        return approval
+                reason=plan.reason,
+                idempotency_key=plan.idempotency_key,
+            ),
+            agent=caller.agent,
+            principal=caller.principal,
+            claimed_for=caller.claimed_for,
+            requesters=sorted(caller.requesters()),
+            rememberable=False,
+            expires_at=datetime.now(UTC) + self.expire_after,
+            channel=entry.owners.channel or self.default_channel,
+            approver_group=entry.owners.approver_group or self.default_approver_group,
+            steps=steps,
+        )
+        return await self._open(approval, caller, {"steps": [step.operation for step in steps]})
 
     async def _announce(
         self, approval: WriteApproval, caller: Caller, extra: dict[str, Any]
@@ -626,9 +820,10 @@ class ApprovalBroker:
             left = deadline - loop.time()
             if left <= 0:
                 if datetime.now(UTC) >= approval.expires_at:
-                    await self._decide(
-                        approval, ApprovalState.EXPIRED, None, "no one approved in time"
-                    )
+                    with contextlib.suppress(LookupError):  # decided at the last moment
+                        await self._decide(
+                            approval, ApprovalState.EXPIRED, None, "no one approved in time"
+                        )
                 break
             try:
                 await asyncio.wait_for(event.wait(), timeout=min(left, POLL_SECONDS))
@@ -705,6 +900,8 @@ class ApprovalBroker:
     ) -> WriteApproval:
         """`grant_days`: how long the grant lasts; None means until revoked."""
         approval = await self._require_pending(approval_id)
+        grant: Grant | None = None
+        pinned: dict[str, str] = {}
         if remember:
             if not approval.rememberable:
                 raise ApprovalError("this operation can only be approved once")
@@ -724,9 +921,18 @@ class ApprovalBroker:
                 max_uses=grant_uses,
                 created_by=approver,
             )
-            self._grants[grant.id] = grant
-            await self._save_grant(grant)
-            approval.grant_id = grant.id
+        # The decision first: a grant is only kept for an approval this approver made
+        # (another replica may have decided the request a moment ago).
+        await self._decide(
+            approval,
+            ApprovalState.APPROVED,
+            approver,
+            "approved",
+            decision="grant" if grant is not None else "once",
+            grant_id=grant.id if grant is not None else None,
+        )
+        if grant is not None:
+            await self.add_grant(grant)
             await self.audit.record(
                 AuditEvent(
                     event="grant_created",
@@ -737,8 +943,6 @@ class ApprovalBroker:
                     extra={"pinned": pinned, "days": grant_days, "max_uses": grant_uses},
                 )
             )
-        approval.decision = "grant" if remember else "once"
-        await self._decide(approval, ApprovalState.APPROVED, approver, "approved")
         return approval
 
     async def deny(self, approval_id: str, approver: str) -> WriteApproval:
@@ -749,11 +953,28 @@ class ApprovalBroker:
     async def expire(self, approval_id: str, note: str) -> None:
         approval = self._approvals.get(approval_id)
         if approval is not None and approval.state is ApprovalState.PENDING:
-            await self._decide(approval, ApprovalState.EXPIRED, None, note)
+            with contextlib.suppress(LookupError):  # decided at this very moment: so be it
+                await self._decide(approval, ApprovalState.EXPIRED, None, note)
 
     async def mark_detached(self, approval: WriteApproval) -> None:
+        """Note that librarian itself makes this write once it is approved (its caller
+        does not wait). Written only while the approval still waits: this replica's copy
+        may be a moment old, and must not replace a decision made since."""
+        if approval.detached:
+            return
         approval.detached = True
-        await self._save(approval)
+        if self.store is None:
+            return
+        # Onto the approval as the database has it now (the replica that opened it may
+        # have noted since where its card was posted), and only while it still waits.
+        data = await self.store.get_doc("approval", approval.id)
+        stored = WriteApproval.model_validate_json(data) if data else approval
+        stored.detached = True
+        pending = ApprovalState.PENDING.value
+        if stored.state is not ApprovalState.PENDING or not await self.store.transition_doc(
+            "approval", approval.id, pending, pending, stored.model_dump_json()
+        ):
+            await self.load(approval.id)  # decided meanwhile: take that
 
     async def claim(self, approval: WriteApproval) -> bool:
         """Move an approved write to EXECUTING, exactly once across all replicas."""
@@ -856,13 +1077,34 @@ class ApprovalBroker:
         return approval
 
     async def _decide(
-        self, approval: WriteApproval, state: ApprovalState, by: str | None, note: str
+        self,
+        approval: WriteApproval,
+        state: ApprovalState,
+        by: str | None,
+        note: str,
+        **more: Any,
     ) -> None:
+        """End an approval's wait. `more`: what else the decision sets on it.
+
+        Only an approval that still waits is decided. Of two decisions made through two
+        replicas at the same moment, the first to reach the database is the decision;
+        the other raises LookupError, and nothing of it is kept.
+        """
         # Store first, then update the shared copy: a waiter that wakes in between must
         # not try to claim a write the database still shows as pending.
-        decided = approval.model_copy(update={"state": state, "decided_by": by, "note": note})
-        await self._save(decided)
-        approval.state, approval.decided_by, approval.note = state, by, note
+        said = {"state": state, "decided_by": by, "note": note, **more}
+        decided = approval.model_copy(update=said)
+        if self.store is not None and not await self.store.transition_doc(
+            "approval",
+            approval.id,
+            ApprovalState.PENDING.value,
+            state.value,
+            decided.model_dump_json(),
+        ):
+            await self.load(approval.id)
+            raise LookupError("this approval is no longer pending")
+        for name, value in said.items():
+            setattr(approval, name, value)
         self._events.setdefault(approval.id, asyncio.Event()).set()
         await self.audit.record(
             AuditEvent(

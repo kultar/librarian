@@ -341,6 +341,25 @@ Before 0.19.1 an `idempotency_key` was matched in one pod's memory only; with tw
 retry on the other pod sent the write again, and grant or automatic writes were never matched.
 Upgrade; the key is now kept in the database with the write.
 
+**"Allow similar" works for some writes and not others, a revoked grant still ran, or the
+console lists different grants and waiting writes each time it is reloaded.**
+Before 0.24.1 each replica read the grants from the database only when it started, and listed
+only the waiting writes it knew itself. With two replicas a grant counted only on the pod the
+approver's browser had reached; a revoke stopped only that pod, and the other one, the next
+time it used the grant, wrote it back as active; a cap on uses was a cap per pod. Upgrade.
+Then open the Grants page with *Include revoked and expired*: a grant you revoked earlier may
+be active again. Revoke it once more; it now holds on every replica.
+
+**Automatic approval ran more often than its daily cap.**
+Before 0.24.1 the day's count was dropped whenever a replica tidied up its rate limits, which
+it does every 500 calls it counts: on a busy deployment the cap never came into effect.
+Upgrade; the count is kept for the day, once for all replicas.
+
+**Two approval cards for one write.**
+Before 0.24.1 a write asked for again through another replica, with no `idempotency_key`,
+opened a second approval; approving both sent the write twice. Upgrade: the request waits
+once, whichever replica is asked.
+
 **"no one can approve: ... (approvers.group)"** when an agent asks to write.
 The agent has no `owner` (or acts for no one) and no approver group is configured, so nobody
 could ever approve: set `approvers.group`, or give the agent an owner who signs in.

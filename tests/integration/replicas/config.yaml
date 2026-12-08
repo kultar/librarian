@@ -11,5 +11,6 @@ callers:
     key_ref: librarian/callers/agent-a
     write_apis: [echo]
     owner: ops@example.com
-writes: {approvers: requester_or_group}
+# The tests of this stack ask for more writes in a minute than one agent gets by default.
+writes: {approvers: requester_or_group, rate_limit_per_minute: 60}
 approvers: {mode: token, console: open}   # the console without sign-in, for the activity check

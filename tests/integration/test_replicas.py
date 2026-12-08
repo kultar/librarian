@@ -327,6 +327,90 @@ async def test_an_agent_waiting_on_one_replica_has_the_outcome_the_other_made() 
     assert time.monotonic() - started < 15
 
 
+def page(base: str, path: str) -> str:
+    """A page of one replica, as a browser gets it."""
+    response = httpx.get(f"{base}{path}")
+    assert response.status_code == 200, response.text
+    return response.text
+
+
+def press(base: str, path: str, **form: str) -> str:
+    """Press a button on a page of one replica: send its form."""
+    return httpx.post(f"{base}{path}", data=form).text
+
+
+def console_token(base: str, path: str) -> str:
+    """The token a console page puts in its forms, as a browser sends it back."""
+    found = re.search(r"name=t value='([0-9a-f]+)'", page(base, path))
+    assert found, f"{base}{path} has no form"
+    return found.group(1)
+
+
+def waiting_token(base: str, approval_id: str) -> str:
+    """The link token of a write that waits, taken from one replica's waiting list."""
+    found = re.search(rf"/approvals/{approval_id}\?t=([0-9a-f]+)", page(base, "/waiting"))
+    assert found, f"{base} does not list the waiting write {approval_id}"
+    return found.group(1)
+
+
+async def test_a_grant_is_one_grant_for_both_replicas() -> None:
+    """ "Allow similar" through one replica: the next such write runs at once through
+    either. Revoked through one console: it waits for a person again through either,
+    and once, whichever is asked. Each console lists what the other replica knows.
+    Until 0.24.1 every replica had its own idea of all of this."""
+    comment = {
+        "api": "echo",
+        "operation": "postComment",
+        "args": {"key": "GRANT-1"},
+        "reason": "integration test",
+    }
+    asked = await tool(A, "write", {**comment, "body": {"body": "first"}})
+    assert asked["status"] == "pending_approval", asked
+    approval_id: str = asked["approval"]
+
+    # The approver's browser reaches B: its waiting list has the write that waits on A.
+    allowed = press(
+        B,
+        f"/approvals/{approval_id}",
+        t=waiting_token(B, approval_id),
+        action="grant",
+        pin="key",
+        days="7",
+    )
+    assert "Similar writes are now allowed by a grant" in allowed, allowed
+    made = await tool(A, "write_status", {"approval": approval_id, "wait_seconds": 30})
+    assert made["state"] == "executed", made
+
+    through_a = await tool(A, "write", {**comment, "body": {"body": "second"}})
+    through_b = await tool(B, "write", {**comment, "body": {"body": "third"}})
+    assert (through_a["status"], through_a["how"]) == ("executed", "grant"), through_a
+    assert (through_b["status"], through_b["how"]) == ("executed", "grant"), through_b
+    grant_id: str = through_a["grant"]
+    assert through_b["grant"] == grant_id
+    for base in (A, B):
+        assert f"/grants/{grant_id}/revoke" in page(base, "/grants"), base
+
+    # The kill switch, pulled on A's console: B asks a person again.
+    revoked = press(A, f"/grants/{grant_id}/revoke", t=console_token(A, "/grants"))
+    assert "Grant revoked" in revoked, revoked
+    after = await tool(B, "write", {**comment, "body": {"body": "fourth"}})
+    assert after["status"] == "pending_approval", after
+    # Asked for again through the other replica, it is the same request: one approval.
+    again = await tool(A, "write", {**comment, "body": {"body": "fourth"}})
+    assert again["status"] == "pending_approval" and again["approval"] == after["approval"]
+    for base in (A, B):
+        assert f"/grants/{grant_id}/revoke" not in page(base, "/grants"), base
+        assert "revoked" in page(base, "/grants?all=1")
+
+    # Nothing B did since has put the grant back (it used to, with its own older copy).
+    still = await tool(B, "write", {**comment, "body": {"body": "fifth"}})
+    assert still["status"] == "pending_approval", still
+    for waiting in (after, still):  # leave nothing waiting for the tests that follow
+        left: str = waiting["approval"]
+        denied = press(A, f"/approvals/{left}", t=waiting_token(A, left), action="deny")
+        assert "denied" in denied, denied
+
+
 def test_pending_request_and_its_link_survive_a_restart() -> None:
     sm = secrets_manager()
     sm.delete_secret(SecretId="lib/echo/read", ForceDeleteWithoutRecovery=True)

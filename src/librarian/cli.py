@@ -695,7 +695,8 @@ def grants_revoke(
         finally:
             await librarian.aclose()
         note = (
-            " (config grants come back on restart: remove them from the config)"
+            " (it stays revoked while the config declares it unchanged; to be rid of it, "
+            "remove it there)"
             if (grant.source == "config")
             else ""
         )

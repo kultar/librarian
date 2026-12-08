@@ -266,6 +266,22 @@ class ConsentBroker:
                 return current
         return self._requests.get(request_id)
 
+    async def refresh(self) -> None:
+        """Pick up the sign-ins asked for through other replicas, and what became of the
+        ones this replica still has as waiting."""
+        if self.store is None:
+            return
+        waiting: set[str] = set()
+        for data in await self.store.list_docs("consent", ConsentState.PENDING.value):
+            stored = ConsentRequest.model_validate_json(data)
+            waiting.add(stored.id)
+            if stored.id not in self._requests:
+                self._requests[stored.id] = stored
+                self._events.setdefault(stored.id, asyncio.Event())
+        for request in list(self._requests.values()):
+            if request.state is ConsentState.PENDING and request.id not in waiting:
+                await self.load(request.id)  # finished through another replica
+
     def pending_for(self, api: str, principal: str) -> ConsentRequest | None:
         for request in self._requests.values():
             if (

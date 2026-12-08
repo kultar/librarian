@@ -88,8 +88,14 @@ async def test_grant_and_automatic_writes_are_idempotent_too(
     tmp_path: Path, router: Router
 ) -> None:
     a, b = await two_replicas(tmp_path, router)
-    a.approvals._grants["g"] = Grant(  # pyright: ignore[reportPrivateUsage]
-        id="g", agent="notes-bot", api="tracker", operation="addComment", created_by="kim@x.test"
+    await a.approvals.add_grant(
+        Grant(
+            id="g",
+            agent="notes-bot",
+            api="tracker",
+            operation="addComment",
+            created_by="kim@x.test",
+        )
     )
     under_grant = await a.write(comment(idempotency_key="tree-1"), KIM)
     assert under_grant.how == "grant" and under_grant.approval_id is not None
@@ -113,7 +119,7 @@ async def test_grant_and_automatic_writes_are_idempotent_too(
         for o in entry.operations
     ]
     await a.registry.save(entry.model_copy(update={"operations": ops}))
-    del a.approvals._grants["g"]  # pyright: ignore[reportPrivateUsage]
+    await a.approvals.revoke_grant("g", "kim@x.test")
     auto = await a.write(comment(idempotency_key="ref-1"), KIM)
     assert auto.how == "auto" and "Approved automatically" in auto.message
     assert auto.approval_id is not None

@@ -73,7 +73,7 @@ class RateLimitStore(Protocol):
     """Counts hits per key and window across replicas (see `librarian.state.StateStore`)."""
 
     async def count_hit(self, key: str, window: int) -> int: ...
-    async def prune_rate_limits(self, before_window: int) -> None: ...
+    async def prune_rate_limits(self, before_window: int, prefix: str) -> None: ...
 
 
 class SharedRateLimiter:
@@ -94,7 +94,8 @@ class SharedRateLimiter:
         count = await self.store.count_hit(f"{self.kind}:{caller}:{api}"[:200], window)
         self._hits += 1
         if self._hits % 500 == 0:  # old windows are never read again
-            await self.store.prune_rate_limits(window - 2)
+            # This limiter's own keys only: the table also holds counts by the day.
+            await self.store.prune_rate_limits(window - 2, f"{self.kind}:")
         return count <= self.per_minute
 
 

@@ -520,6 +520,12 @@ ReadWriteOnce volume with several replicas.
 
 Rate limits are shared: with Postgres, `rate_limit_per_minute` is one limit across all replicas.
 
+So is everything about writes that run without a person asked. A grant is read from the
+database whenever a write asks for one, so *Approve and allow similar* through one replica
+counts on the others from their next write, and so does *Revoke*. A grant's use caps and the
+day's cap of automatic approval are counted there, once for all replicas. A write waits for a
+person once, whichever replica was asked for it, and the console lists what every replica knows.
+
 ## Running it
 
 - **Upgrades**: bump `image.tag`, then `helm upgrade librarian oci://ghcr.io/kultar/charts/librarian
@@ -536,6 +542,11 @@ Rate limits are shared: with Postgres, `rate_limit_per_minute` is one limit acro
   librarian doctor` once: it looks for credentials those versions could have stored in the
   database, and says what to do about each
   ([troubleshooting](troubleshooting.md#agents-and-calls)).
+- **After upgrading from before 0.24.1 with more than one replica**, open the console's
+  Grants page with *Include revoked and expired* and look for a grant you revoked that is
+  active again: until 0.24.1 a replica that used a grant after it was revoked put it back.
+  Revoke it again; it now holds on every replica
+  ([troubleshooting](troubleshooting.md#sign-in-and-approvals)).
 - **Turning things on later**: writes per agent (`write_apis`; the operations themselves are
   enabled from the Slack card or the console when an agent first asks), standing grants
   (`config.writes.grants`; approvers also create them from the approval page, capped by

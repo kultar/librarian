@@ -166,8 +166,12 @@ def _search_form(action: str, query: str, placeholder: str) -> str:
 
 
 async def _pending(librarian: Librarian) -> Pending:
+    """Everything that waits on a person, whichever replica it was asked through (and
+    the grants as they are now, which the overview counts)."""
     await librarian.enablement.refresh()
     await librarian.reviews.refresh()
+    await librarian.approvals.refresh()
+    await librarian.consents.refresh()
     return (
         await _pending_credentials(librarian),
         librarian.approvals.pending(),
@@ -605,8 +609,9 @@ def _grants_page(librarian: Librarian, token: str, include_inactive: bool) -> st
 <p class=lede>Writes an agent may make without asking each time. Revoking one is the kill
 switch: the next such write waits for a person again. <i>Set</i> gives a grant a new expiry,
 counted from now, or makes it last until revoked. <i>Notices</i> is whether each use is posted
-to the channel; every use is in the audit log and on the Activity page regardless. Grants from
-the config file come back on restart.</p>{table}{toggle}"""
+to the channel; every use is in the audit log and on the Activity page regardless. A grant
+from the config file stays revoked for as long as the config declares it unchanged: to allow it
+again, change it there.</p>{table}{toggle}"""
 
 
 def _people_page(librarian: Librarian, token: str, connections: list[Any]) -> str:
@@ -1296,6 +1301,7 @@ def console_routes(librarian: Librarian) -> list[Route]:
         if denied is not None or identity is None:
             return denied or notice("bad", "Error", "Something went wrong.", 400)
         include = request.query_params.get("all") == "1"
+        await librarian.approvals.refresh_grants()  # made or revoked through any replica
         body = _grants_page(librarian, token_for(identity), include)
         return page("Grants", body, kind="console", active="grants")
 

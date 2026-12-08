@@ -30,7 +30,8 @@ high-value target. This document lists what we defend against, how, and what is 
   Auto-learned (provisional) entries can never be written to.
 - Writes use a **separate write credential** (`write_auth`); the read path never holds it.
 - **Automatic approval** is per operation, chosen by an approver (recorded in the
-  entry), capped per day, never for DELETE, still subject to every policy check and the write
+  entry), capped per day (one count in the database for all replicas), never for DELETE,
+  still subject to every policy check and the write
   rate limit, audited on each use (and announced, unless `writes.announce_grants` or the
   grant's notices are off), and revocable with one click.
 - Every write needs a human approval for that exact request (bound by a fingerprint of agent,
@@ -40,6 +41,17 @@ high-value target. This document lists what we defend against, how, and what is 
   the approver chooses (until revoked is allowed unless `writes.max_grant_days` caps it); each is
   revocable or re-timed at once from the console (`librarian grants revoke` too). DELETE
   approvals can never become grants.
+- With several replicas none of them trusts its own memory of a grant or an approval. A grant
+  is read from the database when a write asks for one, so a revoke through any replica (or
+  the CLI) stops it everywhere from its next use. Its uses are counted beside it, atomically
+  and for all replicas together, and using a grant never writes the grant: a replica's older
+  copy cannot replace a revoke or a new expiry, and a change to a grant is only written while
+  the grant is still active. One approval waits per request, whichever replica is asked (the
+  place is taken atomically); a decision is only written onto an approval that still waits,
+  so of two made at the same moment one counts, and a grant is kept only for the approval
+  that won. A revoked grant from the config file stays revoked while the config declares the
+  same grant. **Residual risk:** a write already past the check when the revoke lands (a
+  matter of milliseconds) is still made.
 - Writes are sent exactly once and never follow redirects (a 307/308 would replay the write).
   `Idempotency-Key` is forwarded and idempotent retries return the first result, on any replica
   and after a restart (the key is indexed with the write in the database).

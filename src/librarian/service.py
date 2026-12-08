@@ -1176,9 +1176,8 @@ class Librarian:
             telemetry.write_requests.add(1, {"librarian.api": request.api, "outcome": "denied"})
             raise PolicyDenied(limited)
 
-        grant = self.approvals.find_grant(request, caller)
+        grant = await self.approvals.take_grant(request, caller)
         if grant is not None:
-            await self.approvals.use_grant(grant)
             result = await self.executor.execute_write(entry, op, request, caller)
             telemetry.write_requests.add(1, {"librarian.api": entry.id, "outcome": "granted"})
             notice = WriteApproval(
@@ -2759,6 +2758,7 @@ class Librarian:
         if pending is not None:
             await self.broker.deny(pending.id, by)
             report.cancelled += 1
+        await self.approvals.refresh_pending()  # those asked for through other replicas too
         for approval in [a for a in self.approvals.pending() if a.api == api_id]:
             await self.approvals.deny(approval.id, by)
             report.cancelled += 1

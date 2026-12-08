@@ -199,7 +199,9 @@ Postgres (`database_url: postgresql+asyncpg://...`, the `postgres` extra; in the
 `secrets_backend: aws`: then every replica shares everything, an API learned through one is usable
 through the others at once, and pods need no volume. Set `replicas` (the Helm chart does) and
 librarian refuses to start with per-replica state. Rate limits are counted in the database
-too, so every replica enforces the same limit together.
+too, so every replica enforces the same limit together. So are a grant's uses and the day's
+automatic writes. A grant is read from the database whenever a write asks for one: made or
+revoked through one replica, it holds on all of them from their next write.
 
 **Writes and plain-language requests.** `fetch_timeout_seconds` (100) stops a plain-language
 request and returns what it has, marked partial, before the caller's own timeout;
@@ -760,7 +762,8 @@ declined until a date). Nobody edits YAML.
 **Automatic approval.** When enabling writes (on the enable page, or with the per-operation
 *Change* control on the console's API page) an approver can choose *approve writes automatically*:
 from then on a write to that operation runs right after the policy checks, with no card, up to a
-daily cap (default 100; then a person is asked again). It is recorded on the operation
+daily cap (default 100, one count for all replicas; then a person is asked again). It is recorded
+on the operation
 (`approval: auto`, `auto_limit_per_day`), is in effect at once like any decision, is audited as
 `write_auto` (the console's Activity page lists them) and logged; `writes.announce_auto: true`
 also posts each one to the channel as an FYI with a *Require approval again* link (off by
@@ -780,6 +783,8 @@ approver can **approve once**, **approve and allow similar writes** (a grant for
 operation, with the argument values they choose kept fixed, a length of their choosing from a day
 to until revoked, and an optional use cap), or **deny**. DELETE operations can only ever be
 approved once. The task waits in `AUTH_REQUIRED` and completes on its own after the decision.
+A write asked for again while it waits is the same request, with one card, whichever replica is
+asked; of two decisions made at the same moment, the first is the decision.
 Grants are adjusted or revoked from the console's Grants page at any time; `writes.max_grant_days`
 caps how long one may last (no cap by default).
 
@@ -815,7 +820,10 @@ audit log and on the Activity page.
 
 An agent with no owner and no person can only be approved by the approver group; if no one could
 approve, the write is refused immediately. `librarian grants list|revoke` and `librarian approvals
-list` manage it all; revoking is the kill switch.
+list` manage it all. Revoking is the kill switch: it holds on every replica from the grant's next
+use, and nothing a replica does afterwards takes it back. A grant from the config file is revoked
+the same way and stays revoked for as long as the config declares it unchanged; to allow it
+again, change it there.
 
 ## Several writes as one plan
 
@@ -1413,6 +1421,14 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   rewritten from a newer description of the API does not lose it. An answer that is not
   text (an image, an archive) is no longer passed on as unreadable characters: the agent
   is told its type and size
+- **v0.24.1**: several replicas agree about the writes that run without a person asked. A
+  grant made or revoked through one replica holds on the others at once (grants were read
+  only when a replica started, and a replica that used a revoked grant put it back). A cap
+  on a grant's uses and the day's cap of automatic approval are one count for all replicas
+  (the day's count was dropped whenever a replica tidied up its rate limits). The same write
+  asked for through two replicas waits once, two decisions at the same moment are one, and
+  the console lists the grants and the waiting writes of every replica. A grant from the
+  config file stays revoked until the config changes it
 
 ### Next
 
