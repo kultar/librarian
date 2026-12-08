@@ -314,7 +314,9 @@ def build_mcp(librarian: Librarian) -> MCPServer:
         all its values written out. The first step that fails ends the plan and what was
         made before it is not undone, so order the steps so that a partial result is
         harmless. Returns `pending_approval`; `write_status` with the approval id then
-        shows every step and its result. Give a clear `reason`."""
+        shows every step and its result. Where a person has allowed writes like these
+        before, nobody is asked: it returns `executed` with every step at once (`how`
+        says why). Give a clear `reason`."""
         try:
             plan = plans.parse(
                 {"api": api, "steps": steps, "reason": reason, "idempotency_key": idempotency_key}

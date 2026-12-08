@@ -449,6 +449,14 @@ stands in: they (or the approver group) approve the agent's writes. Two things t
 work through kagent yet: APIs that use each person's own sign-in, and "only the requester may
 approve".
 
+**An agent nobody sits at.** Its writes wait for the owner or the approver group, who may
+be hours away, and by then the agent's turn is over. Decide ahead of time instead: on the
+console's Grants page, *Allow an agent ahead of time* gives the Agent (`payments/release-notes`)
+a grant for the writes of its flow on one API, with the arguments you fix (one repository),
+for as long as you choose. It then makes them without asking, one at a time or as a plan, and
+everything else it asks for still waits for a person. Approving one of its plans with *Approve
+and allow similar plans* makes the same grant.
+
 **What kagent says about the person.** With kagent's token propagation switched on
 (`config.runtimeDefaults.tokenPropagation.enabled=true` when installing it), the agent's
 runtime sends the signed-in user's name in an `X-User-Id` header beside the actor's token. It

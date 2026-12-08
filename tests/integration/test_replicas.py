@@ -252,8 +252,8 @@ def test_a_plan_asked_for_on_a_is_approved_on_b_and_made_in_order() -> None:
     assert "<code>/anything/comments/PAY-1</code>" in page.text
     assert "<code>/anything/comments/{key}</code>" in page.text  # where it goes is not known yet
     assert "from step <code>second</code>" in page.text
-    refused = decide(B, link, "grant")
-    assert refused.status_code == 400 and "never as a grant" in refused.text
+    # Plans like it could be allowed from here on; this one is approved as it stands.
+    assert "Approve and allow similar plans" in page.text
     approved = decide(B, link)
     assert "The 3 writes are being made now, in order." in approved.text, approved.text
 
@@ -390,6 +390,26 @@ async def test_a_grant_is_one_grant_for_both_replicas() -> None:
     for base in (A, B):
         assert f"/grants/{grant_id}/revoke" in page(base, "/grants"), base
 
+    # A plan made of such writes needs nobody either: asked for through B, it is made
+    # within the call, each step under the grant that was given through the other replica.
+    two = [
+        {"id": "one", "operation": "postComment", "args": {"key": "GRANT-1"}, "body": {"n": "1"}},
+        {
+            "id": "two",
+            "operation": "postComment",
+            "args": {"key": "GRANT-1"},
+            "body": {"after": {"$from": "one.json.n"}},
+        },
+    ]
+    planned = await tool(B, "write_plan", {"api": "echo", "reason": "a flow", "steps": two})
+    assert (planned["status"], planned["how"], planned["grant"]) == ("executed", "grant", grant_id)
+    assert [step["state"] for step in planned["steps"]] == ["made", "made"]
+    assert json.loads(planned["steps"][1]["result"]["data"]["data"]) == {"after": "1"}
+    # One of its writes outside the grant (another issue), and the whole plan waits.
+    two[1]["args"] = {"key": "GRANT-2"}
+    waits = await tool(A, "write_plan", {"api": "echo", "reason": "a flow", "steps": two})
+    assert waits["status"] == "pending_approval", waits
+
     # The kill switch, pulled on A's console: B asks a person again.
     revoked = press(A, f"/grants/{grant_id}/revoke", t=console_token(A, "/grants"))
     assert "Grant revoked" in revoked, revoked
@@ -405,7 +425,10 @@ async def test_a_grant_is_one_grant_for_both_replicas() -> None:
     # Nothing B did since has put the grant back (it used to, with its own older copy).
     still = await tool(B, "write", {**comment, "body": {"body": "fifth"}})
     assert still["status"] == "pending_approval", still
-    for waiting in (after, still):  # leave nothing waiting for the tests that follow
+    two[1]["args"] = {"key": "GRANT-1"}  # the plan that ran at once before the revoke
+    no_more = await tool(B, "write_plan", {"api": "echo", "reason": "a flow", "steps": two})
+    assert no_more["status"] == "pending_approval", no_more
+    for waiting in (after, still, waits, no_more):  # leave nothing waiting for later tests
         left: str = waiting["approval"]
         denied = press(A, f"/approvals/{left}", t=waiting_token(A, left), action="deny")
         assert "denied" in denied, denied

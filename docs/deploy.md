@@ -549,7 +549,8 @@ person once, whichever replica was asked for it, and the console lists what ever
   ([troubleshooting](troubleshooting.md#sign-in-and-approvals)).
 - **Turning things on later**: writes per agent (`write_apis`; the operations themselves are
   enabled from the Slack card or the console when an agent first asks), standing grants
-  (`config.writes.grants`; approvers also create them from the approval page, capped by
+  (`config.writes.grants`; approvers also create them from the approval page of a write or a
+  plan, and ahead of time from the console's Grants page, capped by
   `config.writes.max_grant_days`, quieted with `config.writes.announce_grants`), verified
   sign-in for agents' users (`config.principals`), internal
   APIs within the domains you list (`config.internal_hosts`). See [`examples/librarian.yaml`](../examples/librarian.yaml)

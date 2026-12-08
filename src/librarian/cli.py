@@ -664,12 +664,12 @@ def grants_list(
                 if g.max_uses is not None:
                     limits.append(f"{g.uses}/{g.max_uses} uses")
                 if g.max_uses_per_day is not None:
-                    limits.append(f"{g.max_uses_per_day}/day")
+                    limits.append(f"{g.uses_today}/{g.max_uses_per_day} today")
                 if g.expires_at is not None:
                     limits.append(f"until {g.expires_at:%Y-%m-%d %H:%M}")
                 state = "revoked" if g.revoked else "active"
                 typer.echo(
-                    f"{g.id}  {state:<8} {g.agent} → {g.api}.{g.operation} "
+                    f"{g.id}  {state:<8} {g.agent} → {g.scope} "
                     f"pinned={g.pinned_args or '{}'} ({', '.join(limits) or 'no limits'}; "
                     f"by {g.created_by}, {g.source})"
                 )
@@ -700,7 +700,7 @@ def grants_revoke(
             if (grant.source == "config")
             else ""
         )
-        typer.echo(f"revoked {grant.id}: {grant.agent} → {grant.api}.{grant.operation}{note}")
+        typer.echo(f"revoked {grant.id}: {grant.agent} → {grant.scope}{note}")
 
     _run(run())
 

@@ -133,6 +133,12 @@ class PlannedStep(PlanStep):
     method: str = ""
     path: str = ""
     summary: str = ""
+    # How this step came to need no person's approval, where the plan ran with nobody
+    # asked: "grant:<id>" or "auto". Empty: a person approved the plan. Left out of what
+    # is kept where it is empty: a replica of a version before 0.25 refuses a step with a
+    # field it does not know, and has to go on reading the plans a person is asked about
+    # while an upgrade rolls out.
+    allowed_by: str = Field(default="", exclude_if=lambda value: not value)
 
 
 class PlanRequest(BaseModel):

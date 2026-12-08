@@ -185,9 +185,9 @@ operations:
 ```
 
 A write runs after a person approves it on the approval page, under a grant (*approve and allow
-similar writes*: pinned to the agent, the operation and the argument values the approver keeps
-fixed, lasting as long as they choose), or automatically when an approver chose that for the
-operation. A request may carry an `idempotency_key`; a repeat with the same key returns the
+similar writes*, or given ahead of time on the console: for one agent, the operations named and
+the argument values the approver keeps fixed, lasting as long as they choose), or automatically
+when an approver chose that for the operation. A DELETE is approved by a person each time. A request may carry an `idempotency_key`; a repeat with the same key returns the
 first result. Grants are adjusted, revoked or quieted on the console's Grants page.
 
 ## Pagination

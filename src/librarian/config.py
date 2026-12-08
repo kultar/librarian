@@ -127,7 +127,9 @@ class PrincipalSettings(BaseModel):
 
 
 class GrantSettings(BaseModel):
-    """A standing grant declared by the operator (typically for autonomous agents)."""
+    """A standing grant declared by the operator (typically for autonomous agents), for
+    one operation. An approver gives the same from the console, for a whole flow and
+    with an end date. No grant covers a DELETE: one declared for it is never used."""
 
     agent: str
     api: str
@@ -154,7 +156,7 @@ class WriteSettings(BaseModel):
     # (`write_auto`) and the server log, and the console's Activity page shows them.
     announce_auto: bool = False
     # Post a notice to the channel each time a standing grant is used. On by default;
-    # a grant covering a multi-step flow posts one per step, so deployments that find
+    # writes sent one by one post one each (a plan posts one), so deployments that find
     # it noisy turn it off here (every use stays in the audit log, `write`
     # with "ran under grant", the server log and the console's Activity page) or per
     # grant with the Grants page's Notices control (`notify_owner` on the grant).

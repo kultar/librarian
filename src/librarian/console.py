@@ -13,6 +13,7 @@ from __future__ import annotations
 import hmac
 import html
 import json
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -45,13 +46,16 @@ from librarian.registry.models import (
     OAuth2ClientAuth,
     OAuth2UserAuth,
     Operation,
+    ParamLocation,
 )
 from librarian.registry.store import RegistryError
 from librarian.reviews import ReviewRequest
 from librarian.service import Applied, Librarian, LibrarianError
 from librarian.web import (
+    GRANT_CAPS,
     approver_identity,
     expired,
+    grant_caps,
     grant_length,
     grant_length_field,
     notice,
@@ -314,6 +318,7 @@ EVENT_LABELS = {
     "old_proposals_closed": "Old pull requests closed",
     "registry_restored": "Registry restored",
     "write_auto": "Write (automatic)",
+    "plan_allowed": "Plan (not asked)",
     "write_auto_capped": "Automatic writes capped",
     "proposal_merge_failed": "Merge refused",
     "operation_access_set": "Operation decided",
@@ -589,13 +594,13 @@ def _grants_page(librarian: Librarian, token: str, include_inactive: bool) -> st
 
     rows = "".join(
         f"<tr><td>{e(g.agent)}{' for ' + e(g.principal) if g.principal else ''}</td>"
-        f"<td><code>{e(g.api)}.{e(g.operation)}</code></td>"
+        f"<td>{_covers(g)}</td>"
         f"<td>{_pins(g)}</td><td>{_expiry(g)}</td><td>{e(g.source)}, by {e(g.created_by)}</td>"
         f"{notices(g)}{last(g)}</tr>"
         for g in grants
     )
     table = (
-        f"<table><tr><th>Agent</th><th>Operation</th><th>Pinned</th><th>Limits</th>"
+        f"<table><tr><th>Agent</th><th>Writes</th><th>Pinned</th><th>Limits</th>"
         f"<th>Source</th><th>Notices</th><th></th></tr>{rows}</table>"
         if grants
         else "<p class=empty>No standing grants: every write is approved one by one.</p>"
@@ -605,9 +610,11 @@ def _grants_page(librarian: Librarian, token: str, include_inactive: bool) -> st
         if include_inactive
         else "<p class=more><a href='/grants?all=1'>Include revoked and expired</a></p>"
     )
-    return f"""<div class=pagehead><h1>Grants</h1></div>
-<p class=lede>Writes an agent may make without asking each time. Revoking one is the kill
-switch: the next such write waits for a person again. <i>Set</i> gives a grant a new expiry,
+    return f"""<div class=pagehead><h1>Grants</h1>
+<a class=muted href='/grants/new'>Allow an agent ahead of time</a></div>
+<p class=lede>Writes an agent may make without asking each time, one at a time or as a plan.
+Revoking one is the kill switch: the next such write waits for a person again, and a plan
+under way stops before its next step. <i>Set</i> gives a grant a new expiry,
 counted from now, or makes it last until revoked. <i>Notices</i> is whether each use is posted
 to the channel; every use is in the audit log and on the Activity page regardless. A grant
 from the config file stays revoked for as long as the config declares it unchanged: to allow it
@@ -680,6 +687,117 @@ that; the next request for you asks you to sign in again.</p>{body}"""
 def _method_text(approval: WriteApproval) -> str:
     cls = e(approval.method.lower())
     return f"<span class='method {cls}'>{e(approval.method.upper())}</span>"
+
+
+def _covers(grant: Grant) -> str:
+    """What a grant covers: one operation, or the operations of a flow."""
+    if len(grant.operations) == 1:
+        return f"<code>{e(grant.api)}.{e(grant.operation)}</code>"
+    named = ", ".join(f"<code>{e(name)}</code>" for name in grant.operations)
+    return f"{e(grant.api)}: {named}"
+
+
+def _known_agents(librarian: Librarian) -> list[str]:
+    """Agents librarian has a name for: configured ones, and those it has seen ask."""
+    names = {caller.agent for caller in librarian.settings.callers}
+    names |= {rule.agent for rule in librarian.settings.substrate.rules if rule.agent}
+    names |= {grant.agent for grant in librarian.approvals.grants(include_inactive=True)}
+    names |= {approval.agent for approval in librarian.approvals.pending()}
+    return sorted(names - {"", "anonymous"})
+
+
+def _fixable(ops: list[Operation]) -> list[str]:
+    """The arguments a grant for some of these operations could keep fixed: those of
+    the request's address, the most widely taken first."""
+    taken: Counter[str] = Counter()
+    for op in ops:
+        for param in op.parameters:
+            if param.location in (ParamLocation.PATH, ParamLocation.QUERY):
+                taken[param.name] += 1
+    return [name for name, _ in sorted(taken.items(), key=lambda item: (-item[1], item[0]))][:10]
+
+
+def _grant_ahead_page(
+    librarian: Librarian,
+    token: str,
+    entry: ApiEntry | None,
+    typed: Any = None,
+    error: str | None = None,
+) -> str:
+    """The form that gives an agent a grant before it asks. Without an API: the choice
+    of one. `typed`: the form as it was sent, when it is shown again with an error."""
+    head = "<p class=crumbs><a href='/grants'>Grants</a> / ahead of time</p>"
+    if librarian.approvals.approver_mode == "requester":
+        return f"""{head}<div class=pagehead><h1>Allow an agent ahead of time</h1></div>
+<p class=empty>Only the requester approves writes here (<code>writes.approvers: requester</code>),
+so a grant can only be given on the approval page of a write.</p>"""
+    if entry is None:
+        rows = "".join(
+            f"<tr><td><a href='/grants/new?api={e(api.id)}'>{e(api.name)}</a></td>"
+            f"<td><code>{e(api.id)}</code></td>"
+            f"<td>{_n(len(librarian.grantable(api)), 'write')} enabled</td></tr>"
+            for api in librarian.registry.all()
+            if api.status is EntryStatus.VERIFIED and librarian.grantable(api)
+        )
+        listing = (
+            f"<table><tr><th>API</th><th>Id</th><th></th></tr>{rows}</table>"
+            if rows
+            else "<p class=empty>No API has a write enabled that a grant could cover. Enable "
+            "the operations on an API's page first; an agent that asks for one also opens a "
+            "request to enable it.</p>"
+        )
+        return f"""{head}<div class=pagehead><h1>Allow an agent ahead of time</h1></div>
+<p class=lede>Give an agent a grant before it asks for anything: some of an API's writes,
+one at a time or as a plan, without a card each time. Choose the API.</p>{listing}"""
+
+    def was(name: str, default: str = "") -> str:
+        return e(str(typed.get(name, default))) if typed is not None else e(default)
+
+    ticked = set(typed.getlist("op")) if typed is not None else set[str]()
+    ops = librarian.grantable(entry)
+    ticks = "".join(
+        f"<label><input type=checkbox name=op value='{e(op.id)}'"
+        f"{' checked' if op.id in ticked else ''}> {_method(op)}<code>{e(op.id)}</code> "
+        f"<span class=muted>{e(op.path)}{' · ' + e(op.summary[:90]) if op.summary else ''}"
+        "</span></label>"
+        for op in ops
+    )
+    pins = "".join(
+        f"<label><code>{e(name)}</code> <input name='pin.{e(name)}' maxlength=500 "
+        f"value='{was('pin.' + name)}' placeholder='any value' aria-label='{e(name)}'></label>"
+        for name in _fixable(ops)
+    )
+    agents = "".join(f"<option value='{e(name)}'>" for name in _known_agents(librarian))
+    err = f"<p class=err>{e(error)}</p>" if error else ""
+    left_out = len([op for op in entry.operations if op.access is Access.WRITE]) - len(ops)
+    others = (
+        f" {_n(left_out, 'other write')} of this API cannot be ticked: not enabled by anyone, "
+        "or a DELETE, which a person approves each time."
+        if left_out
+        else ""
+    )
+    return f"""{head}<div class=pagehead><h1>Allow an agent to write to {e(entry.name)}</h1></div>
+<p class=lede>The agent then makes the writes you tick without asking, one at a time or as a
+plan, for as long as you choose. Anything else it asks for still waits for a person. Its own
+rules come first: a write it may not ask for (<code>write_apis</code>, <code>limits</code>) is
+refused whatever is granted here. You can revoke the grant at any time.</p>{err}
+<form method=post action='/grants/new'><input type=hidden name=t value='{e(token)}'>
+<input type=hidden name=api value='{e(entry.id)}'>
+<div class=card><h2>Which agent</h2>
+<label>Agent <input name=agent list=agents required maxlength=128 value='{was("agent")}'
+placeholder='as on approval pages and in Activity, such as kagent/notes-agent'></label>
+<datalist id=agents>{agents}</datalist>
+<label>Only when it acts for <input name=principal maxlength=200 value='{was("principal")}'
+placeholder='anyone, or nobody (leave empty)'></label></div>
+<div class=card><h2>Which writes</h2>
+<p class=muted>Tick what the agent may do without asking.{others}</p>{ticks}</div>
+<div class=card><h2>Kept fixed</h2><p class=muted>A value typed here is what every such write
+must have for that argument: one repository, one project. Left empty, the argument is free.
+The request body is never held to anything, so tick only writes whose worst case you accept.</p>
+{pins or "<p class=empty>These operations take no arguments in their address.</p>"}</div>
+<div class=card><h2>For how long</h2>
+<label>For {grant_length_field(librarian.approvals.max_grant_days, selected=30)}</label>
+{GRANT_CAPS}<button>Allow these writes</button></div></form>"""
 
 
 def _pins(grant: Grant) -> str:
@@ -967,6 +1085,14 @@ def _actions(
             f"<span class=bad>{e(record.error or 'unknown error')}</span>. librarian keeps "
             f"trying; or try now.</p>{_form(f'{base}/record', token, 'Write it now', 'quiet')}"
             "</div>"
+        )
+    if entry.status is EntryStatus.VERIFIED and librarian.grantable(entry):
+        cards.append(
+            "<div class=card><h2>Allow an agent ahead of time</h2><p class=muted>Give one agent "
+            "a grant for some of this API's writes before it asks: it then makes them without "
+            "a card each time, one at a time or as a plan, until the grant ends or is revoked."
+            f"</p><p><a href='/grants/new?api={e(entry.id)}'>Choose the agent and the writes"
+            "</a></p></div>"
         )
     if entry.source.kind in ("openapi", "docs"):
         cards.append(
@@ -1305,6 +1431,58 @@ def console_routes(librarian: Librarian) -> list[Route]:
         body = _grants_page(librarian, token_for(identity), include)
         return page("Grants", body, kind="console", active="grants")
 
+    async def grant_ahead(request: Request) -> Response:
+        """The form for a grant given before the agent asks, and what it does."""
+        identity, denied = await guard(request)
+        if denied is not None or identity is None:
+            return denied or notice("bad", "Error", "Something went wrong.", 400)
+        await librarian.registry.refresh_stored()
+        await librarian.approvals.refresh()
+        token = token_for(identity)
+        if request.method == "GET":
+            entry = librarian.registry.get(request.query_params.get("api", "").strip()[:64])
+            if entry is not None and not (
+                entry.status is EntryStatus.VERIFIED and librarian.grantable(entry)
+            ):
+                entry = None
+            body = _grant_ahead_page(librarian, token, entry)
+            return page("Allow an agent ahead of time", body, kind="console", active="grants")
+        form: Any = await request.form()
+        entry = librarian.registry.get(str(form.get("api", "")).strip()[:64])
+        try:
+            in_all, a_day = grant_caps(form)
+            grant = await librarian.allow_ahead(
+                identity,
+                agent=str(form.get("agent", "")),
+                api_id=str(form.get("api", "")),
+                operations=[str(name) for name in form.getlist("op")],
+                pinned={
+                    str(name)[4:]: str(value)
+                    for name, value in form.items()
+                    if str(name).startswith("pin.")
+                },
+                principal=str(form.get("principal", "")),
+                days=grant_length(form),
+                uses=in_all,
+                uses_per_day=a_day,
+            )
+        except (LibrarianError, ApprovalError, ValueError) as exc:
+            body = _grant_ahead_page(librarian, token, entry, form, str(exc))
+            return page(
+                "Allow an agent ahead of time", body, status=400, kind="console", active="grants"
+            )
+        lasts = (
+            f"until {grant.expires_at:%Y-%m-%d}"
+            if grant.expires_at is not None
+            else "until it is revoked"
+        )
+        return notice(
+            "ok",
+            "Grant given",
+            f"{e(grant.agent)} may make these writes without asking, {lasts}: {_covers(grant)}. "
+            "<a href='/grants'>Grants</a>.",
+        )
+
     async def people(request: Request) -> Response:
         identity, denied = await guard(request)
         if denied is not None or identity is None:
@@ -1403,8 +1581,7 @@ def console_routes(librarian: Librarian) -> list[Route]:
             return notice(
                 "ok",
                 "Grant revoked",
-                f"{e(grant.agent)} must ask again for {e(grant.api)}.{e(grant.operation)}. "
-                "<a href='/'>Back</a>.",
+                f"{e(grant.agent)} must ask again for {_covers(grant)}. <a href='/'>Back</a>.",
             )
         if action == "expiry":
             form: Any = await request.form()
@@ -1419,7 +1596,7 @@ def console_routes(librarian: Librarian) -> list[Route]:
             return notice(
                 "ok",
                 "Grant updated",
-                f"The grant for {e(grant.agent)} on {e(grant.api)}.{e(grant.operation)} "
+                f"The grant for {e(grant.agent)} on {_covers(grant)} "
                 f"now lasts {lasts}. <a href='/grants'>Back</a>.",
             )
         if action == "notices":
@@ -1432,8 +1609,8 @@ def console_routes(librarian: Librarian) -> list[Route]:
             return notice(
                 "ok",
                 "Grant updated",
-                f"Each use of the grant for {e(grant.agent)} on {e(grant.api)}."
-                f"{e(grant.operation)} {posted}. <a href='/grants'>Back</a>.",
+                f"Each use of the grant for {e(grant.agent)} on {_covers(grant)} "
+                f"{posted}. <a href='/grants'>Back</a>.",
             )
         if action == "block":
             await librarian.block(api_id, identity)
@@ -1698,6 +1875,7 @@ def console_routes(librarian: Librarian) -> list[Route]:
         Route("/apis", apis, methods=["GET"]),
         Route("/waiting", waiting, methods=["GET"]),
         Route("/grants", grants, methods=["GET"]),
+        Route("/grants/new", grant_ahead, methods=["GET", "POST"]),
         Route("/people", people, methods=["GET"]),
         Route("/me", me, methods=["GET"]),
         Route("/activity", activity, methods=["GET"]),

@@ -37,10 +37,14 @@ high-value target. This document lists what we defend against, how, and what is 
 - Every write needs a human approval for that exact request (bound by a fingerprint of agent,
   principal, operation, arguments and body) or a matching **grant**. Agents cannot approve
   anything; approvals come only from the approval page.
-- Grants are bounded: one agent, one operation, pinned argument values, use caps, and an expiry
-  the approver chooses (until revoked is allowed unless `writes.max_grant_days` caps it); each is
-  revocable or re-timed at once from the console (`librarian grants revoke` too). DELETE
-  approvals can never become grants.
+- Grants are bounded: one agent, one API, the operations named (one, or those of a flow),
+  pinned argument values, caps on uses in all and a day, and an expiry the approver chooses
+  (until revoked is allowed unless `writes.max_grant_days` caps it); each is revocable or
+  re-timed at once from the console (`librarian grants revoke` too). A grant is made on the
+  approval page of a write or a plan, or ahead of time on the console by the people who may
+  use it (not where only the requester approves), and only for operations that are enabled
+  for writes. No grant covers a DELETE, or an operation a reviewer marked as approved each
+  time: not one from the config file either, which before 0.25 could.
 - With several replicas none of them trusts its own memory of a grant or an approval. A grant
   is read from the database when a write asks for one, so a revoke through any replica (or
   the CLI) stops it everywhere from its next use. Its uses are counted beside it, atomically
@@ -58,8 +62,14 @@ high-value target. This document lists what we defend against, how, and what is 
 - **Plans** (several writes approved as one): a plan is on one API, so what a step answers
   only ever goes back to the API that said it. Every step passes the same policy check as a
   write before anyone is asked, and the approval is bound to exactly these steps (a
-  fingerprint of agent, principal and every step); a plan never runs under a grant or
-  automatic approval and cannot become a grant. A value taken from an earlier step
+  fingerprint of agent, principal and every step). A person is asked exactly when one of the
+  plan's writes would be, sent alone: where a grant or automatic approval covers every step,
+  the plan is made with nobody asked, which allows nothing the same writes sent one by one
+  would not get. An argument a grant pins has to be written in the plan (a value from an
+  earlier step has nothing to hold against the grant yet), a DELETE step always waits, a use
+  is taken for every step before the first is sent, and each step is checked again when its
+  turn comes for what allowed it: a grant revoked, or approval required again, ends the plan
+  there. A value taken from an earlier step
   (`{"$from": ...}`) is shown to the approver as a reference, filled in when the plan runs,
   and the step is then checked again as a write with the real value, against the registry
   as it is at that moment. An argument an agent's limits restrict cannot be a reference, and
@@ -87,8 +97,10 @@ high-value target. This document lists what we defend against, how, and what is 
   configured owner) counts as the requester. With `principals.mode: off`, the requester is
   whatever the agent claims: a compromised agent colluding with an insider could name that
   insider. Turn verification on, or use `group` approval for sensitive APIs.
-- **Residual risk:** a grant allows any request body for its operation. Pin the arguments that
-  matter and prefer short expiries.
+- **Residual risk:** a grant allows any request body for its operations, and a grant for a
+  flow, lasting long, is that risk for longer and across more writes. Grant the writes whose
+  worst case is acceptable (opening a pull request, not merging one), pin the arguments that
+  matter, cap the uses a day, and prefer short expiries.
 - **Defense in depth:** scope credentials (read key read-only; write key only what is needed).
 
 ### T2. Prompt injection through API responses or requests

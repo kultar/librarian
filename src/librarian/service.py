@@ -9,6 +9,7 @@ import logging
 import secrets as pysecrets
 import time
 import traceback
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -34,6 +35,7 @@ from librarian import forms, telemetry
 from librarian.approvals import (
     INTERRUPTED_AFTER,
     ApprovalBroker,
+    ApprovalError,
     ApprovalState,
     Grant,
     WriteApproval,
@@ -817,6 +819,7 @@ class Librarian:
         if self.registry.get(plan.api) is None:
             await self.registry.refresh_stored()  # learned on another replica?
         steps: list[PlannedStep] = []
+        ops: list[Operation] = []
         to_enable: list[tuple[ApiEntry, Operation, str]] = []
         entry: ApiEntry | None = None
         for number, step in enumerate(plan.steps, start=1):
@@ -844,6 +847,7 @@ class Librarian:
                 telemetry.write_requests.add(1, {"librarian.api": plan.api, "outcome": "denied"})
                 raise PolicyDenied(reason)
             entry, op = decision.entry, decision.operation
+            ops.append(op)
             steps.append(
                 PlannedStep(**step.model_dump(), method=op.method, path=op.path, summary=op.summary)
             )
@@ -884,12 +888,169 @@ class Librarian:
                 raise PolicyDenied(
                     f"{limited} (a plan of {len(steps)} writes counts as {len(steps)})"
                 )
+        allowed = await self._allowed_already(entry, steps, ops, caller)
+        if allowed is not None:
+            return await self._run_allowed_plan(entry, steps, plan, caller, allowed)
         problem = self.approvals.approval_route(
             caller.requesters(), link_holders=self.settings.approvers.mode == "token"
         )
         if problem is not None:
             raise PolicyDenied(problem)
-        return await self.approvals.open_plan(entry, steps, plan, caller)
+        return await self.approvals.open_plan(
+            entry, steps, plan, caller, rememberable=all(op.rememberable for op in ops)
+        )
+
+    async def _allowed_already(
+        self, entry: ApiEntry, steps: list[PlannedStep], ops: list[Operation], caller: Caller
+    ) -> list[Grant] | None:
+        """Whether nobody has to be asked about a plan: each of its writes, sent alone,
+        would run under a grant or automatic approval. Then a use is taken for each one,
+        every step is marked with what allows it, and the grants are returned (none:
+        automatic approval alone). None: a person decides, as for any other plan.
+
+        This gives an agent nothing the same writes sent one by one would not get. A
+        step of a kind that is approved each time (a DELETE) is never allowed already,
+        and an argument a grant keeps fixed has to be written in the plan: one taken
+        from an earlier step's answer has no value yet to hold against the grant.
+        """
+        await self.approvals.refresh_grants()
+        by: list[Grant | None] = []
+        for step, op in zip(steps, ops, strict=True):
+            request = WriteRequest(
+                api=entry.id, operation=step.operation, args=step.given, body=step.body
+            )
+            grant = self.approvals.find_grant(request, caller) if op.rememberable else None
+            if grant is None and not (op.approval == "auto" and op.method != "DELETE"):
+                return None
+            by.append(grant)
+        # Is there room for all of them? Asked before any use is taken: uses spent on a
+        # plan that then waits for a person after all would be lost.
+        grants = {grant.id: grant for grant in by if grant is not None}
+        wanted = Counter(grant.id for grant in by if grant is not None)
+        for grant in grants.values():
+            if grant.max_uses is not None and grant.uses + wanted[grant.id] > grant.max_uses:
+                return None
+            if (
+                grant.max_uses_per_day is not None
+                and grant.uses_today + wanted[grant.id] > grant.max_uses_per_day
+            ):
+                return None
+        automatic = {op.id: op for grant, op in zip(by, ops, strict=True) if grant is None}
+        asked = Counter(op.id for grant, op in zip(by, ops, strict=True) if grant is None)
+        for op in automatic.values():
+            if await self._auto_used(entry, op) + asked[op.id] > op.auto_limit_per_day:
+                return None
+        for step, op, grant in zip(steps, ops, by, strict=True):
+            if grant is not None:
+                taken = await self.approvals.take_use(grant)
+                step.allowed_by = f"grant:{grant.id}"
+            else:
+                used = await self._auto_count(entry, op)
+                taken = used <= op.auto_limit_per_day
+                step.allowed_by = "auto"
+                if taken:
+                    await self._automatic(entry, op, step, caller, used)
+            if not taken:  # another write took the last use meanwhile: ask a person
+                for marked in steps:
+                    marked.allowed_by = ""
+                return None
+        return list(grants.values())
+
+    async def _automatic(
+        self, entry: ApiEntry, op: Operation, step: PlannedStep, caller: Caller, used: int
+    ) -> None:
+        """Put on record that a step of a plan is approved automatically, as for a
+        write sent alone."""
+        await self.audit.record(
+            AuditEvent(
+                event="write_auto",
+                caller=caller.agent,
+                principal=caller.principal,
+                api=entry.id,
+                operation=op.id,
+                detail=f"auto-approved ({used} of {op.auto_limit_per_day} today), in a plan",
+            )
+        )
+        link = self.auto_link(entry.id, op.id)
+        if self.settings.writes.announce_auto:
+            request = WriteRequest(api=entry.id, operation=op.id, args=step.given, body=step.body)
+            notice = self._notice(entry, op, request, caller)
+            await self.notifier.auto_write_used(notice, used, op.auto_limit_per_day, link)
+        else:
+            log.info(
+                "auto-approved write by %s, in a plan: %s.%s (%d of %d today); require "
+                "approval again at %s",
+                caller.agent,
+                entry.id,
+                op.id,
+                used,
+                op.auto_limit_per_day,
+                link,
+            )
+
+    def _notice(
+        self, entry: ApiEntry, op: Operation, request: WriteRequest, caller: Caller
+    ) -> WriteApproval:
+        """A write that nobody is asked about, in the form the notifier and the record
+        take one."""
+        return WriteApproval(
+            fingerprint=request.fingerprint(caller),
+            api=entry.id,
+            api_name=entry.name,
+            host=entry.host,
+            operation=op.id,
+            method=op.method,
+            path=op.path,
+            request=request,
+            agent=caller.agent,
+            principal=caller.principal,
+            expires_at=datetime.now(UTC),
+            channel=entry.owners.channel or self.settings.notifier.slack.channel,
+        )
+
+    async def _run_allowed_plan(
+        self,
+        entry: ApiEntry,
+        steps: list[PlannedStep],
+        plan: PlanRequest,
+        caller: Caller,
+        grants: list[Grant],
+    ) -> WriteOutcome:
+        """Make a plan nobody has to be asked about, at once and in the way an approved
+        one is made: recorded step by step, each step checked again before it is sent."""
+        approval = await self.approvals.allowed_plan(
+            entry,
+            steps,
+            plan,
+            caller,
+            ran_under="grant" if grants else "auto",
+            grant_id=grants[0].id if grants else None,
+        )
+        # Nothing slow between keeping the plan and taking it to be run: a plan left
+        # "approved" with nobody about to run it would never end.
+        if not await self.approvals.claim(approval):  # cannot be: it was made just now
+            raise WriteRefused("this plan is already being run")
+        try:
+            return await self._run_plan(approval, caller)
+        finally:
+            # One notice for the plan, not one for each of its writes, and whatever
+            # became of it: the notice says how it ended.
+            for grant in grants:
+                if self.settings.writes.announce_grants and grant.notify_owner:
+                    try:
+                        await self.notifier.grant_used(grant, approval)
+                    except Exception as exc:  # the plan's outcome is what the agent gets
+                        log.warning("notice of a plan under grant %s failed: %s", grant.id, exc)
+                else:
+                    log.info(
+                        "plan by %s ran under grant %s: %s, %d writes (use %d%s)",
+                        caller.agent,
+                        grant.id,
+                        entry.id,
+                        len(steps),
+                        grant.uses,
+                        f"/{grant.max_uses}" if grant.max_uses else "",
+                    )
 
     async def _run_plan(self, approval: WriteApproval, caller: Caller) -> WriteOutcome:
         """Make an approved plan's writes in order. Each step is prepared from what the
@@ -963,9 +1124,9 @@ class Librarian:
                 note = await stopped(index, f"did not succeed: {why}.")
                 return WriteOutcome(
                     result,
-                    "approved",
+                    approval.ran_under or "approved",
                     approval.id,
-                    None,
+                    approval.grant_id,
                     f"Plan stopped: {note}",
                     plan_steps(approval),
                 )
@@ -984,6 +1145,19 @@ class Librarian:
             approval, True, approval.result, f"done: {count} writes in order"
         )
         telemetry.write_requests.add(1, {"librarian.api": approval.api, "outcome": "executed"})
+        if approval.ran_under is not None:
+            allowed = {
+                "grant": "a person allowed writes like these before",
+                "auto": "an approver chose automatic approval for these operations",
+            }[approval.ran_under]
+            return WriteOutcome(
+                result,
+                approval.ran_under,
+                approval.id,
+                approval.grant_id,
+                f"Nobody had to be asked: {allowed}. All {count} writes were made, in order.",
+                plan_steps(approval),
+            )
         who = f" by {approval.decided_by}" if approval.decided_by else ""
         return WriteOutcome(
             result,
@@ -1014,6 +1188,17 @@ class Librarian:
             ) from None
         if not decision.allowed or decision.entry is None or decision.operation is None:
             raise _StepNotMade(f"is no longer allowed: {decision.reason}.")
+        if step.allowed_by:
+            # Nobody approved this plan: what allowed the step has to hold now as well.
+            try:
+                withdrawn = await self._no_longer_allowed(step, decision.operation)
+            except Exception as exc:  # the database, say: the step has not been sent
+                log.error("plan %s, step %s: %s", approval.id, step.id, _where(exc))
+                raise _StepNotMade(
+                    f"could not be checked: librarian failed ({_where(exc)})."
+                ) from None
+            if withdrawn:
+                raise _StepNotMade(f"is no longer allowed without asking: {withdrawn}.")
         try:
             return await self.executor.execute_write(
                 decision.entry,
@@ -1040,6 +1225,23 @@ class Librarian:
                 "before sending it again.",
                 unknown=True,
             ) from None
+
+    async def _no_longer_allowed(self, step: PlannedStep, op: Operation) -> str | None:
+        """Why a step of a plan nobody approved may not be sent after all: what allowed
+        it when the plan was asked for has been taken back since. None: it still holds.
+
+        Revoking a grant is the kill switch for a plan that is under way too: the step
+        that was about to be sent is not, and the plan ends there."""
+        kind, _, grant_id = step.allowed_by.partition(":")
+        if kind == "grant":
+            if not op.rememberable:
+                return "this operation is now approved each time"
+            if await self.approvals.grant_in_force(grant_id) is None:
+                return "the grant it ran under was revoked or has expired"
+            return None
+        if op.approval != "auto" or op.method == "DELETE":
+            return "approval is required again for this operation"
+        return None
 
     async def settled(self, approval: WriteApproval, seconds: float) -> WriteApproval:
         """Wait, at most `seconds`, for a write or plan asked for without waiting to end:
@@ -1176,7 +1378,7 @@ class Librarian:
             telemetry.write_requests.add(1, {"librarian.api": request.api, "outcome": "denied"})
             raise PolicyDenied(limited)
 
-        grant = await self.approvals.take_grant(request, caller)
+        grant = await self.approvals.take_grant(request, caller, rememberable=bool(op.rememberable))
         if grant is not None:
             result = await self.executor.execute_write(entry, op, request, caller)
             telemetry.write_requests.add(1, {"librarian.api": entry.id, "outcome": "granted"})
@@ -2391,6 +2593,115 @@ class Librarian:
         )
         return updated, applied, names
 
+    def grantable(self, entry: ApiEntry) -> list[Operation]:
+        """The operations of an API a grant can cover: writes that are enabled and are
+        not of a kind approved each time (a DELETE)."""
+        return [op for op in entry.operations if op.writable and op.rememberable]
+
+    async def allow_ahead(
+        self,
+        by: str,
+        *,
+        agent: str,
+        api_id: str,
+        operations: list[str],
+        pinned: dict[str, str] | None = None,
+        principal: str | None = None,
+        days: int | None = 30,
+        uses: int | None = None,
+        uses_per_day: int | None = None,
+    ) -> Grant:
+        """Give an agent a grant before it asks for anything: these writes on this API,
+        alone or as a plan, with these argument values kept fixed, for this long.
+
+        It is the same grant "approve and allow similar" makes, decided by the same
+        people, without waiting for the agent to trip over each operation. Like any
+        grant it comes after the agent's own rules: it is never used for a write the
+        agent may not ask for (`write_apis`, `limits`)."""
+        if self.approvals.approver_mode == "requester":
+            raise LibrarianError(
+                "only the requester approves writes here (writes.approvers: requester), so a "
+                "grant can only be given on the approval page of a write"
+            )
+        agent = agent.strip()
+        if not agent or len(agent) > 128 or not agent.isprintable():
+            raise LibrarianError("name the agent, as it stands on approval pages and in Activity")
+        person = (principal or "").strip() or None
+        if person is not None and (len(person) > 200 or not person.isprintable()):
+            raise LibrarianError("the person is named by their sign-in, such as an email address")
+        await self.registry.refresh_stored()
+        entry = self.registry.get(api_id)
+        if entry is None:
+            raise LibrarianError(f"unknown API {api_id!r}")
+        if entry.status is not EntryStatus.VERIFIED:
+            raise LibrarianError(f"{entry.id} is not verified: writes need a reviewed entry")
+        if not operations:
+            raise LibrarianError("choose at least one operation")
+        chosen: list[Operation] = []
+        for name in dict.fromkeys(operations):
+            op = entry.operation(name)
+            if op is None:
+                raise LibrarianError(f"{entry.id} has no operation {name!r}")
+            if not op.writable:
+                raise LibrarianError(f"{name} is not enabled for writes: enable it first")
+            if not op.rememberable:
+                raise LibrarianError(
+                    f"{name} is approved each time it is asked for (it deletes data, or a "
+                    "reviewer chose so): no grant covers it"
+                )
+            chosen.append(op)
+        fixed: dict[str, str] = {}
+        for name, value in (pinned or {}).items():
+            value = value.strip()
+            if not value:
+                continue
+            if len(value) > 500:
+                raise LibrarianError(f"the value for {name} is too long")
+            without = [op.id for op in chosen if name not in {p.name for p in op.parameters}]
+            if without:
+                raise LibrarianError(
+                    f"{without[0]} takes no argument {name!r}, so it could not be held to "
+                    "it: untick the operation, or leave that argument free"
+                )
+            fixed[name] = value
+        for cap in (uses, uses_per_day):
+            if cap is not None and cap < 1:
+                raise LibrarianError("a cap on uses is 1 or more")
+        try:
+            expires_at = self.approvals.grant_expiry(days)
+        except ApprovalError as exc:
+            raise LibrarianError(str(exc)) from exc
+        grant = await self.approvals.add_grant(
+            Grant(
+                agent=agent,
+                principal=person,
+                api=entry.id,
+                operations=[op.id for op in chosen],
+                pinned_args=fixed,
+                expires_at=expires_at,
+                max_uses=uses,
+                max_uses_per_day=uses_per_day,
+                created_by=by,
+            )
+        )
+        await self.audit.record(
+            AuditEvent(
+                event="grant_created",
+                api=grant.api,
+                operation=grant.operation,
+                caller=by,
+                detail=f"grant {grant.id} for {grant.agent}, given ahead of any request",
+                extra={
+                    "operations": grant.operations,
+                    "pinned": fixed,
+                    "days": days,
+                    "max_uses": uses,
+                    "max_uses_per_day": uses_per_day,
+                },
+            )
+        )
+        return grant
+
     async def _auto_count(self, entry: ApiEntry, op: Operation) -> int:
         """Count one automatic write today for this operation, across replicas."""
         day = int(time.time() // 86400)
@@ -2399,6 +2710,15 @@ class Librarian:
         key = (entry.id, op.id, day)
         self._auto_uses[key] = self._auto_uses.get(key, 0) + 1
         return self._auto_uses[key]
+
+    async def _auto_used(self, entry: ApiEntry, op: Operation) -> int:
+        """How many automatic writes this operation has had today. Counts none."""
+        day = int(time.time() // 86400)
+        if self.state is None:
+            return self._auto_uses.get((entry.id, op.id, day), 0)
+        key = f"auto:{entry.id}:{op.id}"[:200]
+        counted_on, used = (await self.state.hits([key])).get(key, (day, 0))
+        return used if counted_on == day else 0
 
     def auto_link(self, api_id: str, op_id: str) -> str:
         """The page where an approver puts per-write approval back with one click."""

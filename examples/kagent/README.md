@@ -172,6 +172,9 @@ kubectl delete namespace librarian
 - **Your own agents.** Add the `tools` lines to an Agent and a rule for it to librarian's
   values: [Agent Substrate and kagent](../../docs/integrations.md#agent-substrate-and-kagent)
   has the rules, what kagent can and cannot tell librarian about the person, and the limits.
+- **An agent nobody sits at.** Give it a grant before it asks: on the console's *Grants*
+  page, *Allow an agent ahead of time*, then `kagent/librarian-demo`, the Demo API and
+  `addComment`. Its comments then run without a person, and anything else still waits.
 - **An API nobody set up.** The agent's sandbox can reach nothing but librarian, and
   librarian learns an API when an agent needs it:
 

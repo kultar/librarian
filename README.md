@@ -107,8 +107,9 @@ docker pull ghcr.io/kultar/librarian:0.24.1
    carries on by itself. If the API needs the *person's own* sign-in (OAuth), the person
    behind the agent gets the link instead, signs in to the provider once, and every later
    request for them carries their own token.
-4. Writes wait for a person's approval every time, unless a narrow, expiring grant covers them
-   or an approver chose automatic approval for that operation (capped per day, never DELETE).
+4. Writes wait for a person's approval every time, unless a grant covers them (an approver
+   allowed that agent some writes of that API, for a time) or an approver chose automatic
+   approval for that operation (capped per day). A DELETE is always approved by a person.
    A write nobody has enabled yet is not refused silently: approvers are asked to enable it,
    from Slack or the console, and their decision is in effect at once.
 
@@ -129,14 +130,15 @@ GitHub is written to, never asked: nothing merged or edited there changes what a
 | `capabilities` | List APIs and read operations, each with the arguments it takes (`args`; `team?` may be left out): `{"skill":"capabilities","query":"issues"}`, with `"api":"jira"` that API alone, and with `"api"` and `"operation"` that operation in full, with what its body holds. An agent that may ask for writes on an API also gets its `write_operations`, each with whether writes through it are `enabled`. An answer too large for an agent's context is shortened and says how to see the rest ([more](#big-apis)) | No |
 | `onboard` | Learn an API: `{"skill":"onboard","api":"jira","spec_url":"https://..."}`, `"base_url"` to auto-discover, or `"docs_url"` + `"base_url"` when there is no spec | No |
 | `write` | Change data, with human approval or a grant: `{"skill":"write","api":"jira","operation":"addComment","args":{...},"body":{...},"reason":"why"}`. Optional `idempotency_key`: a repeat returns the first result instead of running again. The answer says how it ran (approved by whom, under which grant, or automatically) | No |
-| `plan` | Several writes on one API, approved as one and made in order: `{"skill":"plan","api":"github","reason":"why","steps":[{"id":"blob","operation":"...","args":{...},"body":{...}}, ...]}`. A later step takes a value an earlier one returned with `{"$from":"blob.sha"}` ([more](#several-writes-as-one-plan)) | No |
+| `plan` | Several writes on one API, approved as one and made in order: `{"skill":"plan","api":"github","reason":"why","steps":[{"id":"blob","operation":"...","args":{...},"body":{...}}, ...]}`. A later step takes a value an earlier one returned with `{"$from":"blob.sha"}`. Where a grant covers each of its writes, nobody is asked ([more](#several-writes-as-one-plan)) | No |
 | `fetch` | Plain language: *"open bugs assigned to the payments team"* (only when a model is configured) | Yes |
 
 The same skills are available as **MCP tools** at `/mcp` (Streamable HTTP, same caller keys):
 `capabilities`, `execute`, `fetch`, `write`, `write_plan`, `write_status`, `enable_status`,
 `onboard`. MCP calls do not wait on a human unless the agent asks: writes and plans return
 `pending_approval` and librarian finishes them once approved (`write_status` reports where a
-write stands and, once run, its result dated as of execution; for a plan, every step), or
+write stands and, once run, its result dated as of execution; for a plan, every step),
+`executed` straight away where a grant or automatic approval covers them, or
 `write_not_enabled` when nobody has enabled that operation yet (approvers are asked;
 `enable_status` says where the request stands). An agent that wants the outcome within its
 turn asks `write_status` with `wait_seconds`: it answers as soon as the write has ended, or
@@ -706,6 +708,11 @@ kagent, an API learned on the spot and a change approved on its page. In stills:
 <em>Approving a plan: a commit and its pull request are six requests and one decision.</em>
 </p>
 
+<p align="center">
+<img src="https://raw.githubusercontent.com/kultar/librarian/main/site/assets/screens/grant-ahead.png" alt="The console page that gives an agent a grant ahead of time: the agent's name, the writes of the API with five ticked and merging left unticked, and the owner and repository kept fixed" width="380"><br>
+<em>Allowing an agent ahead of time: it may open pull requests in one repository without asking, and not merge them.</em>
+</p>
+
 ## The console
 
 The pages listener's root (`/`) is a console for the people who run librarian, with pages for
@@ -716,7 +723,8 @@ standing grants, the people signed in to per-person APIs, each person's own sign
 requests answered from a recipe versus by the model, bytes fetched), the busiest APIs, and the
 recent events for the whole deployment or one API. Activity needs the database; it keeps
 `audit_retention_days` (30) of events, while the audit stream keeps everything. The console shows credential
-*references* only, never values. From there a signed-in approver can **revoke a grant**,
+*references* only, never values. From there a signed-in approver can **give an agent a grant
+ahead of time**, **revoke a grant**,
 **approve** a learned API, **block** or **unblock** one, **forget** one (its open review is closed, whatever waited on a
 person for it is cancelled, and its file leaves the record), **invalidate a credential** (the next call asks for a fresh key), **re-learn** a provisional API from a documentation or spec URL you
 give it, **choose its authentication** when the spec and the model couldn't tell, **change any
@@ -779,10 +787,13 @@ and `..` segments, a leading or trailing slash and encoded slashes are refused. 
 page offers *Allow slashes* for parameters that look like paths, which lands in the entry's review.
 
 The approval card (Slack) shows the operation, arguments and full body. On the approval page the
-approver can **approve once**, **approve and allow similar writes** (a grant for that agent and
-operation, with the argument values they choose kept fixed, a length of their choosing from a day
-to until revoked, and an optional use cap), or **deny**. DELETE operations can only ever be
-approved once. The task waits in `AUTH_REQUIRED` and completes on its own after the decision.
+approver can **approve once**, **approve and allow similar writes**, or **deny**. *Allow
+similar* saves a **grant**: that agent makes writes of that operation again without asking, with
+the argument values the approver chooses kept fixed, for a length of their choosing from a day
+to until revoked, and with optional caps on its uses in all and a day. On a plan's page it is
+*approve and allow similar plans*: the grant then covers the plan's operations, one at a time
+or as a plan. A DELETE is approved by a person each time: no grant covers one, from the config
+file either. The task waits in `AUTH_REQUIRED` and completes on its own after the decision.
 A write asked for again while it waits is the same request, with one card, whichever replica is
 asked; of two decisions made at the same moment, the first is the decision.
 Grants are adjusted or revoked from the console's Grants page at any time; `writes.max_grant_days`
@@ -794,8 +805,20 @@ SSO proxy (`approvers.mode: trusted_header`); the approver group is `approvers.g
 identity provider names it (the chart's `oauth2Proxy.approverGroup`). The Slack user group
 (`notifier.slack.approver_group`) is only who gets pinged. Agents can never approve.
 
+**A grant ahead of time.** An agent nobody sits at should not have to trip over each operation
+of its flow in turn, with someone to find each time. On the console's Grants page, *Allow an
+agent ahead of time* gives it a grant before it asks: the agent (by the name on approval pages
+and in Activity, such as `kagent/notes-agent`), the API, the writes ticked among those that are
+enabled, the arguments kept fixed (one repository, say), a length and caps. It is the grant an
+approval page makes, given by the same people (not where `writes.approvers` is `requester`), and
+stands on the Grants page as one line with one *Revoke*. Like every grant it comes after the
+agent's own rules (`write_apis`, [limits](#limits-inside-an-api)), and it does not look at the
+request body: tick the writes whose worst case you accept. An agent that may open pull requests
+in one repository without asking does not need to be allowed to merge them.
+
 **Autonomous agents** (no person behind them) get an `owner`, who stands in as requester. For
-unattended work, configure bounded grants:
+unattended work give the agent a grant ahead of time, on the console as above or in the config
+file, where a grant names one operation:
 
 ```yaml
 callers:
@@ -814,9 +837,9 @@ writes:
       notify_owner: true               # FYI to the channel on each use
 ```
 
-Each use of a grant is posted to the channel. `writes.announce_grants: false` stops that for all
-grants, and the console's Grants page turns notices off per grant; every use is still in the
-audit log and on the Activity page.
+Each use of a grant is posted to the channel; a plan made under grants is posted once.
+`writes.announce_grants: false` stops that for all grants, and the console's Grants page turns
+notices off per grant; every use is still in the audit log and on the Activity page.
 
 An agent with no owner and no person can only be approved by the approver group; if no one could
 approve, the write is refused immediately. `librarian grants list|revoke` and `librarian approvals
@@ -873,16 +896,24 @@ What holds for a plan:
   written in the plan, not taken from an earlier step; and so has everything a DELETE is
   sent, so that the approver sees what is removed. Operations nobody has enabled yet are
   asked for together, in one enable request.
-- **A person approves exactly this plan, once.** The approval page shows each request where
-  it will go, with its body, and marks what an earlier step will supply. A plan never runs
-  under a grant or automatic approval, even when each of its writes
-  would, and cannot be approved "and allow similar". A plan changed anywhere is another
-  plan. Against the write rate limit it counts as as many writes as it has steps, so
-  `writes.rate_limit_per_minute` (10 by default) is also the longest plan an agent can ask
-  for.
+- **A person is asked exactly when one of its writes would be, sent alone.** The approval
+  page shows each request where it will go, with its body, and marks what an earlier step
+  will supply. The approver approves exactly this plan (a plan changed anywhere is another
+  plan), or approves it and allows plans like it: a grant for its operations, with the
+  arguments all its steps share kept fixed. Against the write rate limit a plan counts as as
+  many writes as it has steps, so `writes.rate_limit_per_minute` (10 by default) is also the
+  longest plan an agent can ask for.
+- **Where a grant or automatic approval covers every one of its writes, nobody is asked** and
+  the plan is made at once. That gives an agent nothing the same writes sent one by one would
+  not. Each write is a use of its grant (or counts against the day's cap of automatic
+  approval), and there has to be room for all of them before the first is sent; the channel
+  gets one notice for the plan. An argument a grant keeps fixed has to be written in the
+  plan, not taken from an earlier step, and a plan with a DELETE always waits for a person.
 - **Each step is checked again when its turn comes**, with the values now filled in (what an
   API answers is not trusted to be a safe argument) and against the registry as it is then
-  (an operation disabled or suspended in the meantime is not sent).
+  (an operation disabled or suspended in the meantime is not sent). In a plan nobody was
+  asked about, what allowed the step is checked again as well: revoking the grant, or
+  requiring approval again for the operation, ends the plan before its next step.
 - **The first step that fails ends the plan, and nothing is undone.** librarian cannot take
   back what an API has done, so order the steps so that a plan that stops part of the way
   leaves nothing harmful (above: objects nothing refers to until the branch exists). The
@@ -1429,6 +1460,14 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   asked for through two replicas waits once, two decisions at the same moment are one, and
   the console lists the grants and the waiting writes of every replica. A grant from the
   config file stays revoked until the config changes it
+- **v0.25**: an agent approved for the long term. Most use comes from agents nobody sits
+  at, and asking a person about each write of each run does not work for them. A grant can
+  now cover the operations of a whole flow; an approver gives one ahead of time from the
+  console (the agent, the API, the writes, the arguments kept fixed, a length, caps), or
+  with *approve and allow similar plans* on a plan's page; and a plan is made without asking
+  when a grant or automatic approval covers every one of its writes, where every plan used
+  to wait. Revoking the grant stops a plan under way before its next step. No grant covers
+  a DELETE any more, one from the config file included
 
 ### Next
 

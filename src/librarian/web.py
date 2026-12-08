@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
-from librarian.approvals import ApprovalBroker, ApprovalError, WriteApproval
+from librarian.approvals import ApprovalBroker, ApprovalError, WriteApproval, shared_args
 from librarian.config import ApproverSettings
 from librarian.credentials import CredentialBroker, CredentialRequest
 from librarian.plans import PlannedStep, Ref
@@ -484,6 +484,27 @@ def grant_length(form: Any, name: str = "days") -> int | None:
     return int(raw)
 
 
+GRANT_CAPS = (
+    "<label>At most <input name=max_uses type=number min=1 placeholder='unlimited'> uses in all"
+    "</label><label>At most <input name=max_uses_per_day type=number min=1 "
+    "placeholder='unlimited'> a day</label>"
+)
+
+
+def grant_caps(form: Any) -> tuple[int | None, int | None]:
+    """The caps chosen for a grant: uses in all, and uses a day. None: no cap."""
+
+    def chosen(name: str) -> int | None:
+        raw = str(form.get(name, "")).strip()
+        if not raw:
+            return None
+        if not raw.isdigit() or int(raw) < 1:
+            raise ValueError("a cap on uses is a whole number, 1 or more; leave it empty for none")
+        return int(raw)
+
+    return chosen("max_uses"), chosen("max_uses_per_day")
+
+
 def _plan_value(value: Any) -> str:
     """An argument of a plan's step, for the approver: a value, or where it will come from."""
     e = html.escape
@@ -538,7 +559,9 @@ def _for_whom(approval: WriteApproval) -> str:
     return "nobody (autonomous agent)"
 
 
-def _plan_form(approval: WriteApproval, token: str, error: str | None) -> str:
+def _plan_form(
+    approval: WriteApproval, token: str, error: str | None, max_days: int | None = None
+) -> str:
     """The approval page of a plan: every write, exactly as it will be sent, in order."""
     e = html.escape
     count = len(approval.steps)
@@ -584,6 +607,26 @@ def _plan_form(approval: WriteApproval, token: str, error: str | None) -> str:
     hidden = f'<input type=hidden name=t value="{e(token)}">'
     for_whom = f" for {e(approval.principal)}" if approval.principal else ""
     err = f"<p class=err>{e(error)}</p>" if error else ""
+    if approval.rememberable:
+        operations = list(dict.fromkeys(step.operation for step in approval.steps))
+        named = ", ".join(f"<code>{e(name)}</code>" for name in operations)
+        pins = "".join(
+            f"<label><input type=checkbox name=pin value='{e(name)}' checked> "
+            f"keep <code>{e(name)}</code> = {e(json.dumps(value))}</label>"
+            for name, value in shared_args(approval.steps).items()
+        )
+        remember = f"""<div class=card><h2>Approve and allow similar plans</h2>
+<p class=muted>Lets <b>{e(approval.agent)}</b> make writes of these kinds again without
+asking{for_whom}, one at a time or as a plan: {named}. Unchecked arguments may differ; the
+request bodies may always differ. You can revoke this at any time.</p>
+<form method=post>{hidden}<input type=hidden name=action value=grant>{pins}
+<label>For {grant_length_field(max_days)}</label>{GRANT_CAPS}
+<button class=quiet>Approve and allow similar</button></form></div>"""
+    else:
+        remember = (
+            "<p class=muted>One of these writes deletes data (or is of a kind that is approved "
+            "each time), so this plan can only be approved as it stands.</p>"
+        )
     return f"""<h1>Approve a plan for {e(approval.api_name)}</h1>
 <p class=lede><b>{e(approval.agent)}</b> wants to make {count} writes{for_whom}, in this order.
 Nothing is sent until you decide.</p>{err}
@@ -591,9 +634,10 @@ Nothing is sent until you decide.</p>{err}
 {legend}{"".join(cards)}
 <div class=card><h2>Approve the plan</h2><p class=muted>Makes exactly these {count} writes,
 once, one after the other. The first that fails ends the plan; what was made before it is not
-undone. A plan is approved as it stands and never remembered as a grant.</p>
+undone.</p>
 <form method=post>{hidden}<input type=hidden name=action value=once>
 <button>Approve this plan</button></form></div>
+{remember}
 <div class=zone><h2>Deny</h2><p class=muted>The agent is told the plan was refused. Nothing
 is sent.</p>
 <form method=post>{hidden}<input type=hidden name=action value=deny>
@@ -613,7 +657,7 @@ def _approval_form(
     as_form: AsForm | None = None,
 ) -> str:
     if approval.steps:
-        return _plan_form(approval, token, error)
+        return _plan_form(approval, token, error, max_days)
     e = html.escape
     req = approval.request
     method = approval.method.upper()
@@ -660,8 +704,7 @@ def _approval_form(
 again without asking{for_whom}. Unchecked arguments may differ; the request body may
 always differ. You can revoke this at any time.</p>
 <form method=post>{hidden}<input type=hidden name=action value=grant>{pins}
-<label>For {grant_length_field(max_days)}</label>
-<label>At most <input name=max_uses type=number min=1 placeholder="unlimited"> uses</label>
+<label>For {grant_length_field(max_days)}</label>{GRANT_CAPS}
 <button class=quiet>Approve and allow similar</button></form></div>"""
     elif method == "DELETE":
         remember = (
@@ -721,17 +764,16 @@ def approval_routes(
                 return _notice("bad", f"{what} denied", "The agent was told.")
             if action == "once":
                 await approvals.approve(approval.id, approver)
-            elif action == "grant" and approval.steps:
-                raise ApprovalError("a plan is approved as it stands, never as a grant")
             elif action == "grant":
-                max_uses = str(form.get("max_uses", "")).strip()
+                in_all, a_day = grant_caps(form)
                 await approvals.approve(
                     approval.id,
                     approver,
                     remember=True,
                     pin=[str(p) for p in form.getlist("pin")],
                     grant_days=grant_length(form),
-                    grant_uses=int(max_uses) if max_uses.isdigit() else None,
+                    grant_uses=in_all,
+                    grant_uses_per_day=a_day,
                 )
             else:
                 return _page(
@@ -751,7 +793,10 @@ def approval_routes(
                 _approval_form(approval, token, str(exc), approvals.max_grant_days, as_form),
                 400,
             )
-        extra = " Similar writes are now allowed by a grant." if action == "grant" else ""
+        extra = ""
+        if action == "grant":
+            what = "Plans like it are" if approval.steps else "Similar writes are"
+            extra = f" {what} now allowed by a grant."
         made = (
             f"The {len(approval.steps)} writes are being made now, in order."
             if approval.steps

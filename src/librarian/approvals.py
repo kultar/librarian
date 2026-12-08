@@ -26,7 +26,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from librarian import telemetry
 from librarian.audit import AuditEvent, AuditSink
@@ -94,19 +94,28 @@ class WriteApproval(BaseModel):
     # Requested by a caller that does not wait (e.g. MCP): librarian runs the write
     # itself once approved, and the caller polls for the outcome.
     detached: bool = False
+    # A plan nobody was asked about, because each of its writes was allowed already: by a
+    # grant ("grant"; `grant_id` is the first of them) or by automatic approval alone
+    # ("auto"). Each step says which (`PlannedStep.allowed_by`).
+    ran_under: Literal["grant", "auto"] | None = None
     channel: str | None = None
     approver_group: str | None = None
     notifier_ref: dict[str, str] = Field(default_factory=dict[str, str])
 
 
 class Grant(BaseModel):
-    """Standing permission for one agent to make one kind of write."""
+    """Standing permission for one agent to make some kinds of write on one API,
+    alone or as the steps of a plan."""
 
     id: str = Field(default_factory=lambda: uuid.uuid4().hex)
     agent: str
     principal: str | None = None  # None = any principal (or none)
     api: str
-    operation: str
+    # The operations it covers. Until 0.25 a grant covered exactly one: `operation` is
+    # still the first of them, which is all that a replica of an older version reads
+    # (to it, such a grant is narrower than it is).
+    operation: str = ""
+    operations: list[str] = Field(default_factory=list[str])
     # Argument values that must match exactly; unpinned arguments are free.
     pinned_args: dict[str, str] = Field(default_factory=dict[str, str])
     expires_at: datetime | None = None
@@ -121,10 +130,27 @@ class Grant(BaseModel):
     revoked: bool = False
     notify_owner: bool = True  # post a notice each time the grant is used
 
+    @model_validator(mode="after")
+    def _names_its_operations(self) -> Grant:
+        named = list(dict.fromkeys(self.operations or [self.operation]))
+        if not all(named):
+            raise ValueError("a grant names the operations it covers")
+        self.operations, self.operation = named, named[0]
+        return self
+
+    @property
+    def scope(self) -> str:
+        """What it covers, in a line: `jira.addLabel`, or `github: op, op, op`."""
+        if len(self.operations) == 1:
+            return f"{self.api}.{self.operation}"
+        return f"{self.api}: {', '.join(self.operations)}"
+
+    def in_force(self, now: datetime) -> bool:
+        """Neither revoked nor expired: whether it has uses left is another matter."""
+        return not self.revoked and (self.expires_at is None or now < self.expires_at)
+
     def usable(self, now: datetime) -> bool:
-        if self.revoked:
-            return False
-        if self.expires_at is not None and now >= self.expires_at:
+        if not self.in_force(now):
             return False
         if self.max_uses is not None and self.uses >= self.max_uses:
             return False
@@ -135,7 +161,9 @@ class Grant(BaseModel):
     def matches(self, request: WriteRequest, caller: Caller, now: datetime) -> bool:
         if not self.usable(now):
             return False
-        if (self.agent, self.api, self.operation) != (caller.agent, request.api, request.operation):
+        if (self.agent, self.api) != (caller.agent, request.api):
+            return False
+        if request.operation not in self.operations:
             return False
         if (
             self.principal is not None
@@ -181,6 +209,25 @@ def _uses_key(grant: Grant) -> str:
 
 def _day_key(grant: Grant) -> str:
     return f"grant-day:{_kept_as(grant)}"
+
+
+def shared_args(steps: Sequence[PlannedStep]) -> dict[str, str]:
+    """The arguments every step of a plan gives, written out and with one value: what
+    a grant for plans like it can keep fixed (`owner` and `repo`, where every step is
+    about one repository). An argument one step lacks, or takes from an earlier step's
+    answer, is not among them: a grant could not hold that step to it."""
+    shared: dict[str, str] | None = None
+    for step in steps:
+        given = {
+            name: text
+            for name, value in step.given.items()
+            if (text := _arg_text(value)) is not None
+        }
+        if shared is None:
+            shared = given
+        else:
+            shared = {name: text for name, text in shared.items() if given.get(name) == text}
+    return shared or {}
 
 
 def _arg_text(value: ArgValue | None) -> str | None:
@@ -443,18 +490,35 @@ class ApprovalBroker:
         now = datetime.now(UTC)
         return next((g for g in self.grants() if g.matches(request, caller, now)), None)
 
-    async def take_grant(self, request: WriteRequest, caller: Caller) -> Grant | None:
+    async def take_grant(
+        self, request: WriteRequest, caller: Caller, *, rememberable: bool = True
+    ) -> Grant | None:
         """The grant this write may run under, with one use of it taken. None: a person
         has to decide.
 
         The grants are read from the database for this: one made through another replica
-        counts at once, and so does a revoke."""
+        counts at once, and so does a revoke. `rememberable` is the operation's: a write
+        of a kind that is approved each time (a DELETE) runs under no grant, wherever
+        the grant comes from."""
+        if not rememberable:
+            return None
         await self.refresh_grants()
         now = datetime.now(UTC)
         for grant in self.grants():
             if grant.matches(request, caller, now) and await self._take_use(grant, now):
                 return grant
         return None
+
+    async def take_use(self, grant: Grant) -> bool:
+        """One more use of a grant a write is about to run under (a step of a plan).
+        False: it has none left."""
+        return await self._take_use(grant, datetime.now(UTC))
+
+    async def grant_in_force(self, grant_id: str) -> Grant | None:
+        """The grant, as the database has it now, if it is neither revoked nor expired."""
+        await self.refresh_grants()
+        grant = self._grants.get(grant_id)
+        return grant if grant is not None and grant.in_force(datetime.now(UTC)) else None
 
     async def _take_use(self, grant: Grant, now: datetime) -> bool:
         """Count one use of this grant. False: it has none left (today, or at all).
@@ -720,12 +784,69 @@ class ApprovalBroker:
         return None  # the place changed hands four times while we looked: ask anyway
 
     async def open_plan(
-        self, entry: ApiEntry, steps: list[PlannedStep], plan: PlanRequest, caller: Caller
+        self,
+        entry: ApiEntry,
+        steps: list[PlannedStep],
+        plan: PlanRequest,
+        caller: Caller,
+        *,
+        rememberable: bool = False,
     ) -> WriteApproval:
         """One approval for several writes, to be run in order once someone approves
-        exactly these. It can only be approved as it is: never remembered as a grant."""
+        exactly these. `rememberable`: whether the approver may also allow plans like
+        it from now on. Not when one of its steps is approved each time (a DELETE)."""
+        approval = self._plan(entry, steps, plan, caller)
+        approval.rememberable = rememberable
+        return await self._open(approval, caller, {"steps": [step.operation for step in steps]})
+
+    async def allowed_plan(
+        self,
+        entry: ApiEntry,
+        steps: list[PlannedStep],
+        plan: PlanRequest,
+        caller: Caller,
+        *,
+        ran_under: Literal["grant", "auto"],
+        grant_id: str | None,
+    ) -> WriteApproval:
+        """The record of a plan nobody has to be asked about: each of its writes is
+        allowed already. It is kept as an approved plan is, so that it is run, recorded
+        step by step, closed if librarian stops in the middle, and found by
+        `write_status` in the same way. No card is posted for it."""
+        approval = self._plan(entry, steps, plan, caller)
+        approval.state = ApprovalState.APPROVED
+        approval.ran_under, approval.grant_id = ran_under, grant_id
+        approval.note = "every write of it was allowed already"
+        self._approvals[approval.id] = approval
+        self._events[approval.id] = asyncio.Event()
+        await self._save(approval)
+        await self._remember_key(approval)
+        telemetry.write_requests.add(
+            1, {"librarian.api": approval.api, "outcome": "granted" if grant_id else "auto"}
+        )
+        await self.audit.record(
+            AuditEvent(
+                event="plan_allowed",
+                caller=caller.agent,
+                principal=caller.principal,
+                api=approval.api,
+                operation="plan",
+                detail=plan.reason or None,
+                extra={
+                    "approval": approval.id,
+                    "steps": [step.operation for step in steps],
+                    "allowed_by": [step.allowed_by for step in steps],
+                    **({"claimed_for": caller.claimed_for} if caller.claimed_for else {}),
+                },
+            )
+        )
+        return approval
+
+    def _plan(
+        self, entry: ApiEntry, steps: list[PlannedStep], plan: PlanRequest, caller: Caller
+    ) -> WriteApproval:
         names = ", ".join(step.operation for step in steps)
-        approval = WriteApproval(
+        return WriteApproval(
             fingerprint=plan.fingerprint(caller),
             api=entry.id,
             api_name=entry.name,
@@ -750,7 +871,6 @@ class ApprovalBroker:
             approver_group=entry.owners.approver_group or self.default_approver_group,
             steps=steps,
         )
-        return await self._open(approval, caller, {"steps": [step.operation for step in steps]})
 
     async def _announce(
         self, approval: WriteApproval, caller: Caller, extra: dict[str, Any]
@@ -897,28 +1017,42 @@ class ApprovalBroker:
         pin: list[str] | None = None,
         grant_days: int | None = 7,
         grant_uses: int | None = None,
+        grant_uses_per_day: int | None = None,
     ) -> WriteApproval:
-        """`grant_days`: how long the grant lasts; None means until revoked."""
+        """`remember`: also allow writes like this one from now on (for a plan: its
+        operations, alone or in a plan). `pin`: the arguments to keep fixed.
+        `grant_days`: how long the grant lasts; None means until revoked."""
         approval = await self._require_pending(approval_id)
         grant: Grant | None = None
         pinned: dict[str, str] = {}
         if remember:
             if not approval.rememberable:
-                raise ApprovalError("this operation can only be approved once")
+                raise ApprovalError(
+                    "a plan with a step that is approved each time can only be approved as it is"
+                    if approval.steps
+                    else "this operation can only be approved once"
+                )
             expires_at = self.grant_expiry(grant_days)
-            pinned = {
-                name: text
-                for name in (pin or [])
-                if (text := _arg_text(approval.request.args.get(name))) is not None
-            }
+            if approval.steps:
+                operations = [step.operation for step in approval.steps]
+                fixable = shared_args(approval.steps)
+            else:
+                operations = [approval.operation]
+                fixable = {
+                    name: text
+                    for name, value in approval.request.args.items()
+                    if (text := _arg_text(value)) is not None
+                }
+            pinned = {name: fixable[name] for name in (pin or []) if name in fixable}
             grant = Grant(
                 agent=approval.agent,
                 principal=approval.principal,
                 api=approval.api,
-                operation=approval.operation,
+                operations=operations,
                 pinned_args=pinned,
                 expires_at=expires_at,
                 max_uses=grant_uses,
+                max_uses_per_day=grant_uses_per_day,
                 created_by=approver,
             )
         # The decision first: a grant is only kept for an approval this approver made
@@ -940,7 +1074,13 @@ class ApprovalBroker:
                     operation=grant.operation,
                     caller=approver,
                     detail=f"grant {grant.id} for {grant.agent}",
-                    extra={"pinned": pinned, "days": grant_days, "max_uses": grant_uses},
+                    extra={
+                        "operations": grant.operations,
+                        "pinned": pinned,
+                        "days": grant_days,
+                        "max_uses": grant_uses,
+                        "max_uses_per_day": grant_uses_per_day,
+                    },
                 )
             )
         return approval

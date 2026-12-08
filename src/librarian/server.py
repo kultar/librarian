@@ -163,7 +163,8 @@ def build_agent_card(librarian: Librarian, *, require_auth: bool | None = None) 
                 "earlier step returned. What each body holds is told by the capabilities "
                 "skill, asked with api and operation. The first step that fails ends the "
                 "plan; what was "
-                "made before it is not undone. The result lists every step."
+                "made before it is not undone. The result lists every step. A plan whose "
+                "writes a person has allowed before is made at once, with nobody asked."
             ),
             tags=["api", "write", "approval"],
         )

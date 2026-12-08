@@ -18,16 +18,31 @@ from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from librarian.approvals import ApprovalError, ApprovalState, WriteApproval
+from librarian.approvals import ApprovalError, ApprovalState, Grant, WriteApproval, shared_args
 from librarian.audit import MemoryAuditSink
-from librarian.calls import Caller, Limits
+from librarian.calls import Caller, Limits, WriteRequest
 from librarian.errors import ApiUnavailable
 from librarian.executor import PolicyDenied
-from librarian.notifiers import write_blocks, write_outcome_text, write_reply
-from librarian.plans import PlanError, PlanRequest, PlanStep, Ref, parse, resolve, step_key
+from librarian.notifiers import SlackNotifier, write_blocks, write_outcome_text, write_reply
+from librarian.plans import (
+    PlanError,
+    PlannedStep,
+    PlanRequest,
+    PlanStep,
+    Ref,
+    parse,
+    resolve,
+    step_key,
+)
 from librarian.registry.models import ApiEntry
 from librarian.secrets import FileSecretStore
-from librarian.service import Librarian, LibrarianError, WriteNotEnabled, WriteRefused
+from librarian.service import (
+    Librarian,
+    LibrarianError,
+    WriteNotEnabled,
+    WriteOutcome,
+    WriteRefused,
+)
 from librarian.web import approval_routes
 from tests.conftest import ANY_AGE, TRACKER, RecordingNotifier, Router, write_entries
 from tests.surfaces import approve_the_write, mcp_at, served
@@ -189,7 +204,7 @@ async def test_a_plan_is_one_approval_and_its_writes_are_made_in_order(
     task = asyncio.create_task(librarian.plan(a_plan(), AGENT))
     [approval] = await waiting(librarian)
     assert forge.received == []  # nothing is sent before someone approves
-    assert (approval.operation, len(approval.steps), approval.rememberable) == ("plan", 5, False)
+    assert (approval.operation, len(approval.steps), approval.rememberable) == ("plan", 5, True)
     first = approval.steps[0]
     assert (first.method, first.path) == ("POST", "/repos/{owner}/{repo}/blobs")
     assert [kind for kind, _ in notifier.write_events] == ["opened"]  # one card, not five
@@ -679,12 +694,13 @@ async def test_the_approver_sees_every_write_as_it_will_be_sent(
     assert "<code>number</code> from step <code>pull</code>" in page
     assert page.index("is not known yet") < page.index("1. <span class='method post'>")
     assert "Open a pull request" in page
-    assert "allow similar" not in page  # a plan is never remembered as a grant
-    with pytest.raises(ApprovalError, match="can only be approved once"):
-        await librarian.approvals.approve(approval.id, "leads@x.test", remember=True)
+    # It can be approved as it stands, or with plans like it allowed from now on. What
+    # such a grant can keep fixed is what every step gives, written out: not `number`,
+    # which one step has and which is not known yet.
+    assert "Approve and allow similar plans" in page
+    assert "name=pin value='owner' checked" in page and "name=pin value='repo' checked" in page
+    assert "name=pin value='number'" not in page
     token = link.split("t=")[1]
-    refused = c.post(link.split("?")[0], data={"t": token, "action": "grant"})
-    assert refused.status_code == 400 and "never as a grant" in refused.text
     assert forge.received == []
     done = c.post(link.split("?")[0], data={"t": token, "action": "once"})
     assert done.status_code == 200 and "The 6 writes are being made now, in order." in done.text
@@ -698,7 +714,7 @@ async def test_the_card_and_the_reply_describe_the_plan(librarian: Librarian, fo
     card = json.dumps(write_blocks(approval, "https://x.test/approvals/1?t=2", []))
     assert "Plan approval needed: Forge" in card
     assert "*Plan:* 5 writes, in order" in card and "1. `createBlob` POST /repos/" in card
-    assert "Review plan" in card and "allow similar" not in card
+    assert "Review plan" in card and "approve it and allow plans like it" in card
     await librarian.approvals.approve(approval.id, "leads@x.test")
     await asyncio.wait_for(task, 5)
     assert write_reply(approval) == (
@@ -1114,3 +1130,540 @@ async def test_a_plan_over_a2a(librarian: Librarian, forge: Forge) -> None:
         card = (await http.get("/.well-known/agent-card.json")).json()
         assert "plan" in {skill["id"] for skill in card["skills"]}
     assert forge.order == ["/blobs", "/trees", "/commits", "/refs", "/pulls"]
+
+
+# -- a plan nobody has to be asked about ---------------------------------------------------
+#
+# A plan asks a person exactly when one of its writes would, sent alone. Where a grant or
+# automatic approval covers every step it is made at once; where one step is outside, the
+# whole plan waits, as any plan does.
+
+FLOW = ["createBlob", "createTree", "createCommit", "createRef", "createPull"]
+
+
+async def granted(librarian: Librarian, *operations: str, **more: Any) -> Grant:
+    """A grant for the release-notes agent on the forge: these operations (the whole
+    flow, when none is named), in one repository unless `pinned_args` says otherwise."""
+    # These tests ask for more writes in a minute than an agent gets by default, and
+    # are not about that limit.
+    librarian.policy.write_rate_limiter.per_minute = 1000
+    more.setdefault("pinned_args", dict(WHERE))
+    return await librarian.approvals.add_grant(
+        Grant(
+            agent="release-notes",
+            api="forge",
+            operations=list(operations) or FLOW,
+            created_by="leads@x.test",
+            **more,
+        )
+    )
+
+
+async def asks(librarian: Librarian, plan: PlanRequest, caller: Caller = AGENT) -> WriteApproval:
+    """Ask for a plan that has to wait for a person: the approval it waits on."""
+    asked = await librarian._start_plan(plan, caller)  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(asked, WriteApproval), "the plan ran with nobody asked"
+    assert asked.state is ApprovalState.PENDING
+    return asked
+
+
+def blobs(count: int) -> list[dict[str, Any]]:
+    return [
+        {"id": f"blob{n}", "operation": "createBlob", "args": WHERE, "body": {"content": str(n)}}
+        for n in range(count)
+    ]
+
+
+async def automatic(librarian: Librarian, cap: int, *operations: str) -> None:
+    """An approver chose automatic approval for these operations of the forge."""
+    librarian.policy.write_rate_limiter.per_minute = 1000  # as in `granted`
+    entry = librarian.registry.get("forge")
+    assert entry is not None
+    chosen = [
+        op.model_copy(update={"approval": "auto", "auto_limit_per_day": cap})
+        if op.id in operations
+        else op
+        for op in entry.operations
+    ]
+    await librarian.registry.save(entry.model_copy(update={"operations": chosen}))
+
+
+async def test_a_plan_whose_writes_are_all_allowed_needs_nobody(
+    librarian: Librarian, forge: Forge, notifier: RecordingNotifier, audit: MemoryAuditSink
+) -> None:
+    grant = await granted(librarian)
+    outcome = await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert forge.order == ["/blobs", "/trees", "/commits", "/refs", "/pulls"]
+    assert forge.received[3][1] == {"ref": "refs/heads/notes", "sha": "c0mm17"}
+    assert (outcome.how, outcome.grant_id) == ("grant", grant.id)
+    assert outcome.message == (
+        "Nobody had to be asked: a person allowed writes like these before. "
+        "All 5 writes were made, in order."
+    )
+    assert outcome.steps is not None and [s["state"] for s in outcome.steps] == ["made"] * 5
+
+    # No card and nothing waiting; one notice for the plan, not one for each write.
+    assert [kind for kind, _ in notifier.write_events] == ["closed", "grant_used"]
+    assert librarian.approvals.pending() == []
+    # It is on record as an approved plan is: found by `write_status`, each step with
+    # what allowed it, each write with the plan and the step it was.
+    assert outcome.approval_id is not None
+    record = await librarian.approvals.load(outcome.approval_id)
+    assert record is not None
+    assert (record.state, record.ran_under, record.decided_by) == (
+        ApprovalState.EXECUTED,
+        "grant",
+        None,
+    )
+    assert [step.allowed_by for step in record.steps] == [f"grant:{grant.id}"] * 5
+    assert librarian.write_status(record)["state"] == "executed"
+    events = [event.event for event in audit.events]
+    assert events.count("plan_allowed") == 1 and events.count("write") == 5
+    assert "write_requested" not in events
+    made = [event.extra for event in audit.events if event.event == "write"]
+    assert [extra["step"] for extra in made] == ["blob", "tree", "commit", "branch", "pull"]
+    assert {extra["approval"] for extra in made} == {record.id}
+    # Each write is a use of the grant.
+    assert librarian.approvals.grants()[0].uses == 5
+
+    # Over MCP, where a plan otherwise answers "pending": made within the one call.
+    again = await librarian.request_plan(a_plan(reason="Release notes for 2.5"), AGENT)
+    assert isinstance(again, WriteOutcome) and again.how == "grant"
+    assert len(forge.received) == 10 and librarian.approvals.grants()[0].uses == 10
+
+
+async def test_the_channel_is_told_once_about_a_plan_under_a_grant(
+    librarian: Librarian, forge: Forge
+) -> None:
+    """One message for the plan, after it ran: what it was, and how it ended."""
+    posted: list[str] = []
+
+    def slack(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"ok": True, "channel": "C1", "ts": "1.2"})
+
+    channel = SlackNotifier(
+        "a-token-for-tests",
+        "#writes",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(slack)),
+    )
+    librarian.notifier = librarian.approvals.notifier = channel
+    await granted(librarian)
+    await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert posted == [
+        ":robot_face: `release-notes` ran a plan of 5 writes (`createBlob`, `createTree`, "
+        "`createCommit`, `createRef`, `createPull`) on Forge under a standing grant (use 5). "
+        "All were made, in order."
+    ]
+    # A plan that stops part of the way is told as that.
+    forge.fail["/refs"] = httpx.Response(409, json={"message": "Reference already exists"})
+    stopped = await asyncio.wait_for(librarian.plan(a_plan(reason="once more"), AGENT), 5)
+    assert stopped.message.startswith("Plan stopped: step 4 of 5 (branch) did not succeed")
+    assert (
+        len(posted) == 2
+        and "(use 10). It stopped: step 4 of 5 (branch) did not succeed" in posted[1]
+    )
+    # A write sent alone under the same grant is named by what it was, not by the first
+    # of the grant's operations.
+    pull = WriteRequest(api="forge", operation="createPull", args=WHERE, body={"title": "More"})
+    await asyncio.wait_for(librarian.write(pull, AGENT), 5)
+    assert posted[2].startswith(
+        ":robot_face: `release-notes` ran `createPull` on Forge under a standing grant (use 11)."
+    )
+
+
+async def test_one_write_outside_the_grants_and_the_whole_plan_waits(
+    librarian: Librarian, forge: Forge
+) -> None:
+    grant = await granted(librarian, *FLOW[:4])  # everything but opening the pull request
+    asked = await asks(librarian, a_plan())
+    assert forge.received == [] and len(asked.steps) == 5
+    assert all(not step.allowed_by for step in asked.steps)
+    assert librarian.approvals.grants()[0].uses == 0  # no use is taken for a plan that waits
+    await librarian.approvals.deny(asked.id, "leads@x.test")
+
+    # A grant for another repository, or another agent's, covers none of it.
+    await librarian.approvals.revoke_grant(grant.id, "leads@x.test")
+    await granted(librarian, pinned_args={"owner": "acme", "repo": "website"})
+    await librarian.approvals.add_grant(
+        Grant(agent="someone-else", api="forge", operations=FLOW, created_by="leads@x.test")
+    )
+    await asks(librarian, a_plan())
+    assert forge.received == []
+
+
+async def test_what_a_grant_keeps_fixed_has_to_be_written_in_the_plan(
+    librarian: Librarian, forge: Forge
+) -> None:
+    """Labelling is allowed for pull request 12. A plan that takes the number from the
+    step that opens the pull request will get 12, but nobody can know that yet."""
+    await granted(librarian)
+    await granted(librarian, "labelPull", pinned_args={**WHERE, "number": "12"})
+    label: dict[str, Any] = {
+        "id": "label",
+        "operation": "labelPull",
+        "args": {**WHERE, "number": {"$from": "pull.number"}},
+        "body": {"labels": ["notes"]},
+    }
+    await asks(librarian, a_plan(steps=[*steps(), label]))
+    assert forge.received == []
+    label["args"] = {**WHERE, "number": 12}  # written out, it is covered
+    outcome = await asyncio.wait_for(librarian.plan(a_plan(steps=[*steps(), label]), AGENT), 5)
+    assert outcome.how == "grant" and len(forge.received) == 6
+
+
+async def test_a_delete_is_asked_about_each_time_whatever_is_granted(
+    librarian: Librarian, forge: Forge
+) -> None:
+    # No approval page makes such a grant. A config file can declare one.
+    await granted(librarian, *FLOW, "deleteRef")
+    tidy = {"id": "tidy", "operation": "deleteRef", "args": {**WHERE, "ref": "notes"}}
+    asked = await asks(librarian, a_plan(steps=[*steps(), tidy]))
+    assert not asked.rememberable and forge.received == []
+    with pytest.raises(ApprovalError, match="can only be approved as it is"):
+        await librarian.approvals.approve(asked.id, "leads@x.test", remember=True)
+    link = librarian.approvals.link(asked).removeprefix(librarian.settings.public_url)
+    page = page_client(librarian).get(link).text
+    assert "allow similar" not in page and "can only be approved as it stands" in page
+    # Sent alone it waits too: no grant covers a DELETE, wherever the grant comes from.
+    alone = await librarian._start_write(  # pyright: ignore[reportPrivateUsage]
+        WriteRequest(api="forge", operation="deleteRef", args={**WHERE, "ref": "notes"}), AGENT
+    )
+    assert isinstance(alone, WriteApproval) and forge.received == []
+
+
+async def test_automatic_approval_counts_for_each_step_of_a_plan(
+    librarian: Librarian, forge: Forge, audit: MemoryAuditSink
+) -> None:
+    await automatic(librarian, 2, *FLOW)
+    outcome = await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert (outcome.how, outcome.grant_id) == ("auto", None) and len(forge.received) == 5
+    assert outcome.message == (
+        "Nobody had to be asked: an approver chose automatic approval for these operations. "
+        "All 5 writes were made, in order."
+    )
+    counted = [event for event in audit.events if event.event == "write_auto"]
+    assert len(counted) == 5 and counted[0].detail == "auto-approved (1 of 2 today), in a plan"
+
+    # Each of the five has had one of its two for today. A plan that would take an
+    # operation past its cap waits for a person, and counts nothing.
+    await asks(librarian, a_plan(steps=blobs(2)))
+    assert len([event for event in audit.events if event.event == "write_auto"]) == 5
+    one_more = await asyncio.wait_for(librarian.plan(a_plan(steps=blobs(1)), AGENT), 5)
+    assert one_more.how == "auto" and len(forge.received) == 6
+    await asks(librarian, a_plan(steps=blobs(1), reason="a third today"))
+
+
+async def test_a_grant_and_automatic_approval_can_cover_a_plan_between_them(
+    librarian: Librarian, forge: Forge
+) -> None:
+    grant = await granted(librarian, *FLOW[:4])
+    await automatic(librarian, 10, "createPull")
+    outcome = await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert (outcome.how, outcome.grant_id) == ("grant", grant.id) and len(forge.received) == 5
+    assert outcome.approval_id is not None
+    record = await librarian.approvals.load(outcome.approval_id)
+    assert record is not None
+    assert [step.allowed_by for step in record.steps] == [f"grant:{grant.id}"] * 4 + ["auto"]
+
+
+async def test_a_plan_needs_a_use_of_the_grant_for_each_of_its_writes(
+    librarian: Librarian, forge: Forge
+) -> None:
+    grant = await granted(librarian, max_uses=7)
+    assert (await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)).how == "grant"
+    # Two uses are left and the next plan needs five: it waits, and takes none.
+    await asks(librarian, a_plan(reason="Release notes for 2.5"))
+    assert librarian.approvals.grants()[0].uses == 5 and len(forge.received) == 5
+    # A cap for the day is counted the same way.
+    await librarian.approvals.revoke_grant(grant.id, "leads@x.test")
+    await granted(librarian, max_uses_per_day=4)
+    await asks(librarian, a_plan(reason="Release notes for 2.6"))
+    assert librarian.approvals.grants()[0].uses_today == 0 and len(forge.received) == 5
+    # Two writes fit into the day, twice.
+    for round_ in range(2):
+        fits = await asyncio.wait_for(librarian.plan(a_plan(steps=blobs(2)), AGENT), 5)
+        assert fits.how == "grant" and len(forge.received) == 7 + 2 * round_
+    await asks(librarian, a_plan(steps=blobs(1)))
+
+
+async def test_a_plan_that_takes_a_grants_last_uses_is_still_made_in_full(
+    librarian: Librarian, forge: Forge
+) -> None:
+    """Its uses are taken before the first write is sent, so by then the grant is used
+    up. That is not the grant being taken back: every step is still sent."""
+    await granted(librarian, max_uses=5)
+    outcome = await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert outcome.how == "grant" and len(forge.received) == 5
+    assert librarian.approvals.grants() == []  # nothing left of it
+    await asks(librarian, a_plan(reason="Release notes for 2.5"))
+
+
+async def test_a_use_taken_by_someone_else_meanwhile_makes_the_plan_wait(
+    librarian: Librarian, forge: Forge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Looking whether a grant has room for the plan and taking its uses are two moments.
+    A write on another replica can take the last use in between: then the plan is not
+    made on the uses it did get, it waits for a person, whole."""
+    await granted(librarian, max_uses=5)
+    take = librarian.approvals.take_use
+    taken = 0
+
+    async def but_the_third_is_gone(grant: Grant) -> bool:
+        nonlocal taken
+        taken += 1
+        return taken < 3 and await take(grant)
+
+    monkeypatch.setattr(librarian.approvals, "take_use", but_the_third_is_gone)
+    asked = await asks(librarian, a_plan())
+    assert forge.received == [] and taken == 3
+    assert all(not step.allowed_by for step in asked.steps)
+
+
+async def test_two_plans_at_once_cannot_both_run_on_uses_enough_for_one(
+    replicas: Replicas, forge_api: Forge
+) -> None:
+    a, b = await replicas(), await replicas()
+    for one in (a, b):
+        one.policy.write_rate_limiter.per_minute = 1000
+    await a.approvals.add_grant(
+        Grant(
+            agent="release-notes",
+            api="forge",
+            operations=FLOW,
+            pinned_args=dict(WHERE),
+            created_by="leads@x.test",
+            max_uses=7,
+        )
+    )
+    # Each needs five of the seven, and each sees seven when it looks.
+    first, second = await asyncio.gather(
+        a.request_plan(a_plan(reason="through A"), AGENT),
+        b.request_plan(a_plan(reason="through B"), AGENT),
+    )
+    ran = [outcome for outcome in (first, second) if isinstance(outcome, WriteOutcome)]
+    assert len(ran) <= 1 and len(forge_api.received) == 5 * len(ran)
+    await a.approvals.refresh()
+    assert all(g.uses <= 7 for g in a.approvals.grants(include_inactive=True))
+    for outcome in (first, second):  # what did not run waits for a person, whole
+        if isinstance(outcome, WriteApproval):
+            assert outcome.state is ApprovalState.PENDING
+            assert all(not step.allowed_by for step in outcome.steps)
+
+
+async def test_yesterdays_automatic_writes_do_not_count_against_todays_plan(
+    replicas: Replicas, forge_api: Forge
+) -> None:
+    a = await replicas()
+    assert a.state is not None
+    await automatic(a, 1, *FLOW)
+    yesterday = int(datetime.now(UTC).timestamp() // 86400) - 1
+    for name in FLOW:
+        await a.state.count_hit(f"auto:forge:{name}", yesterday)  # the cap of one, used
+    outcome = await asyncio.wait_for(a.plan(a_plan(), AGENT), 10)
+    assert outcome.how == "auto" and len(forge_api.received) == 5
+    await asks(a, a_plan(reason="a second today"))  # today's one each is gone now
+
+
+async def test_revoking_a_grant_stops_a_plan_that_is_under_way(
+    librarian: Librarian, forge: Forge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grant = await granted(librarian)
+    send = librarian.executor.execute_write
+
+    async def and_then_revoke(*args: Any, **kwargs: Any) -> Any:
+        result = await send(*args, **kwargs)
+        if len(forge.received) == 2:  # the tree has just been made
+            await librarian.approvals.revoke_grant(grant.id, "leads@x.test")
+        return result
+
+    monkeypatch.setattr(librarian.executor, "execute_write", and_then_revoke)
+    with pytest.raises(WriteRefused) as stopped:
+        await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert forge.order == ["/blobs", "/trees"]
+    assert str(stopped.value) == (
+        "plan stopped: step 3 of 5 (commit) is no longer allowed without asking: the grant "
+        "it ran under was revoked or has expired. The steps before it were made and are "
+        "not undone: blob, tree."
+    )
+    [record] = [a for a in librarian.approvals._approvals.values() if a.steps]  # pyright: ignore[reportPrivateUsage]
+    assert record.state is ApprovalState.FAILED
+    assert [step["state"] for step in librarian.write_status(record)["steps"]] == [
+        "made",
+        "made",
+        "not sent",
+        "not sent",
+        "not sent",
+    ]
+
+
+async def test_requiring_approval_again_stops_a_plan_that_is_under_way(
+    librarian: Librarian, forge: Forge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await automatic(librarian, 10, *FLOW)
+    send = librarian.executor.execute_write
+
+    async def and_then_require_approval(*args: Any, **kwargs: Any) -> Any:
+        result = await send(*args, **kwargs)
+        if len(forge.received) == 1:  # the approver's one click, after the first write
+            entry = librarian.registry.get("forge")
+            assert entry is not None
+            each = [op.model_copy(update={"approval": "each"}) for op in entry.operations]
+            await librarian.registry.save(entry.model_copy(update={"operations": each}))
+        return result
+
+    monkeypatch.setattr(librarian.executor, "execute_write", and_then_require_approval)
+    with pytest.raises(WriteRefused) as stopped:
+        await asyncio.wait_for(librarian.plan(a_plan(), AGENT), 5)
+    assert forge.order == ["/blobs"]
+    assert str(stopped.value).startswith(
+        "plan stopped: step 2 of 5 (tree) is no longer allowed without asking: approval is "
+        "required again for this operation. The steps before it were made"
+    )
+
+
+async def test_a_plan_nobody_approved_is_kept_as_an_approved_one_is(
+    replicas: Replicas, forge_api: Forge
+) -> None:
+    a, b = await replicas(), await replicas()
+    assert a.state is not None
+    grant = await a.approvals.add_grant(
+        Grant(
+            agent="release-notes",
+            api="forge",
+            operations=FLOW,
+            pinned_args=dict(WHERE),
+            created_by="leads@x.test",
+            max_uses=12,
+        )
+    )
+    # Allowed through one replica, asked for through the other: made at once.
+    outcome = await asyncio.wait_for(b.plan(a_plan(idempotency_key="notes-2.4"), AGENT), 10)
+    assert outcome.how == "grant" and len(forge_api.received) == 5
+    assert outcome.approval_id is not None
+    kept = json.loads(await a.state.get_doc("approval", outcome.approval_id) or "{}")
+    assert (kept["state"], kept["ran_under"], kept["grant_id"]) == ("executed", "grant", grant.id)
+    assert [step["allowed_by"] for step in kept["steps"]] == [f"grant:{grant.id}"] * 5
+    assert len(kept["step_results"]) == 5
+    # Asked for again with the same key, through either replica, it is not made again.
+    again = await asyncio.wait_for(a.plan(a_plan(idempotency_key="notes-2.4"), AGENT), 10)
+    assert again.how == "idempotent" and len(forge_api.received) == 5
+    # Its five uses are counted once, for both replicas.
+    for one in (a, b):
+        await one.approvals.refresh()
+        assert [g.uses for g in one.approvals.grants()] == [5]
+
+    # Revoked through one replica, the next plan through the other waits for a person.
+    await a.approvals.revoke_grant(grant.id, "leads@x.test")
+    asked = await asks(b, a_plan(reason="Release notes for 2.5"))
+    assert len(forge_api.received) == 5
+    # A plan a person is asked about is kept without the field that says what allowed a
+    # step: a replica of a version before 0.25 would refuse a step that has it.
+    waiting_one = json.loads(await a.state.get_doc("approval", asked.id) or "{}")
+    assert all("allowed_by" not in step for step in waiting_one["steps"])
+    assert PlannedStep.model_validate(waiting_one["steps"][0]).allowed_by == ""
+
+
+# -- approving a plan, and plans like it from now on --------------------------------------
+
+
+def test_what_a_grant_for_plans_like_this_one_can_keep_fixed() -> None:
+    def planned(*found: dict[str, Any]) -> list[PlannedStep]:
+        return [PlannedStep.model_validate(step) for step in found]
+
+    assert shared_args(planned(*steps())) == {"owner": "acme", "repo": "payments"}
+    # Not an argument one step lacks, has another value for, or takes from an earlier step.
+    label = {
+        "id": "label",
+        "operation": "labelPull",
+        "args": {**WHERE, "number": {"$from": "pull.number"}},
+    }
+    elsewhere = {"id": "other", "operation": "createBlob", "args": {**WHERE, "repo": "website"}}
+    assert shared_args(planned(*steps(), label)) == {"owner": "acme", "repo": "payments"}
+    assert shared_args(planned(*steps(), elsewhere)) == {"owner": "acme"}
+    assert shared_args(planned(label)) == {"owner": "acme", "repo": "payments"}
+    assert shared_args([]) == {}
+
+
+async def test_approving_a_plan_can_allow_plans_like_it(librarian: Librarian, forge: Forge) -> None:
+    librarian.policy.write_rate_limiter.per_minute = 1000  # as in `granted`
+    task = asyncio.create_task(librarian.plan(a_plan(), AGENT))
+    [approval] = await waiting(librarian)
+    link = librarian.approvals.link(approval).removeprefix(librarian.settings.public_url)
+    c = page_client(librarian)
+    page = c.get(link).text
+    offered = page[page.index("Approve and allow similar plans") :]
+    assert all(f"<code>{name}</code>" in offered for name in FLOW)
+    assert "one at a time or as a plan" in offered and "name=max_uses_per_day" in offered
+    done = c.post(
+        link.split("?")[0],
+        data={
+            "t": link.split("t=")[1],
+            "action": "grant",
+            "pin": ["owner", "repo"],
+            "days": "30",
+            "max_uses_per_day": "20",
+        },
+    )
+    assert done.status_code == 200 and "Plans like it are now allowed by a grant." in done.text
+    outcome = await asyncio.wait_for(task, 5)
+    assert outcome.how == "approved" and len(forge.received) == 5  # this one, a person approved
+
+    [grant] = librarian.approvals.grants()
+    assert grant.operations == FLOW and grant.operation == "createBlob"
+    assert grant.pinned_args == {"owner": "acme", "repo": "payments"}
+    assert (grant.max_uses, grant.max_uses_per_day, grant.uses) == (None, 20, 0)
+    assert grant.expires_at is not None
+    assert timedelta(days=29) < grant.expires_at - datetime.now(UTC) <= timedelta(days=30)
+    assert (approval.decision, approval.grant_id) == ("grant", grant.id)
+    assert write_reply(approval).endswith("in order. Plans like it are now allowed by a grant.")
+
+    # The next plan like it: other content, the same kinds of write, the same repository.
+    other = steps()
+    other[0]["body"] = {"content": "other notes"}
+    again = await asyncio.wait_for(librarian.plan(a_plan(steps=other), AGENT), 5)
+    assert again.how == "grant" and len(forge.received) == 10
+    # One of those writes sent alone, too.
+    pull = WriteRequest(api="forge", operation="createPull", args=WHERE, body={"title": "More"})
+    assert (await asyncio.wait_for(librarian.write(pull, AGENT), 5)).how == "grant"
+    # In another repository, or a kind of write the plan did not have: a person is asked.
+    elsewhere = {"owner": "acme", "repo": "website"}
+    there = await librarian._start_write(  # pyright: ignore[reportPrivateUsage]
+        pull.model_copy(update={"args": elsewhere}), AGENT
+    )
+    label = await librarian._start_write(  # pyright: ignore[reportPrivateUsage]
+        WriteRequest(api="forge", operation="labelPull", args={**WHERE, "number": 12}, body={}),
+        AGENT,
+    )
+    assert isinstance(there, WriteApproval) and isinstance(label, WriteApproval)
+    assert len(forge.received) == 11
+
+
+async def test_arguments_left_unticked_are_free_in_plans_like_it(
+    librarian: Librarian, forge: Forge
+) -> None:
+    librarian.policy.write_rate_limiter.per_minute = 1000  # as in `granted`
+    task = asyncio.create_task(librarian.plan(a_plan(), AGENT))
+    [approval] = await waiting(librarian)
+    # Kept fixed: the organisation. Not the repository, and nothing the plan did not give.
+    await librarian.approvals.approve(
+        approval.id, "leads@x.test", remember=True, pin=["owner", "number", "nonsense"]
+    )
+    await asyncio.wait_for(task, 5)
+    [grant] = librarian.approvals.grants()
+    assert grant.pinned_args == {"owner": "acme"}
+    await librarian.approvals.revoke_grant(grant.id, "leads@x.test")
+
+    # A plan across two repositories: the repository cannot be kept fixed, even if asked
+    # for, because no one value of it would cover every step.
+    forge.answers["/blobs"] = {"sha": "b10b"}
+    across = [
+        *steps(),
+        {"id": "other", "operation": "createPull", "args": {"owner": "acme", "repo": "website"}},
+    ]
+    asked = await asks(librarian, a_plan(steps=across))
+    await librarian.approvals.approve(
+        asked.id, "leads@x.test", remember=True, pin=["owner", "repo"]
+    )
+    [grant] = librarian.approvals.grants()
+    assert grant.pinned_args == {"owner": "acme"} and grant.operations == FLOW

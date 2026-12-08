@@ -329,14 +329,24 @@ class SlackNotifier(Notifier):
         if not grant.notify_owner:
             return
         uses = f"{grant.uses}" + (f"/{grant.max_uses}" if grant.max_uses else "")
+        if approval_like.steps:  # a whole plan, told once, after it ran
+            names = ", ".join(f"`{step.operation}`" for step in approval_like.steps)
+            did = f"ran a plan of {len(approval_like.steps)} writes ({names[:400]})"
+            more = (
+                " All were made, in order."
+                if approval_like.state is ApprovalState.EXECUTED
+                else f" It stopped: {(approval_like.note or 'no reason recorded')[:300]}"
+            )
+        else:
+            did = f"ran `{approval_like.operation}`"
+            more = f" Args: `{json.dumps(approval_like.request.args)[:300]}`"
         await self._call(
             "chat.postMessage",
             {
                 "channel": approval_like.channel or self.default_channel,
                 "text": (
-                    f":robot_face: `{grant.agent}` ran `{grant.operation}` on "
-                    f"{approval_like.api_name} under a standing grant (use {uses}). Args: "
-                    f"`{json.dumps(approval_like.request.args)[:300]}`"
+                    f":robot_face: `{grant.agent}` {did} on {approval_like.api_name} under a "
+                    f"standing grant (use {uses}).{more}"
                 ),
             },
         )
@@ -678,9 +688,10 @@ def write_reply(approval: WriteApproval) -> str:
     """The thread reply under a write card: what actually happened, in a few words."""
     who = f" by {approval.decided_by}" if approval.decided_by else ""
     if approval.state is ApprovalState.EXECUTED and approval.steps:
+        grant = " Plans like it are now allowed by a grant." if approval.decision == "grant" else ""
         return (
             f":white_check_mark: Done: all {len(approval.steps)} writes of the plan were "
-            f"made on {approval.api_name}, in order."
+            f"made on {approval.api_name}, in order.{grant}"
         )
     if approval.state is ApprovalState.EXECUTED:
         status = (approval.result or {}).get("status_code")
@@ -751,7 +762,8 @@ def write_blocks(
                     "text": (f"{who} " if who else "")
                     + (
                         "Every write is on the review page. Approve the plan as it stands, "
-                        "or deny it."
+                        + ("approve it and allow plans like it, " if approval.rememberable else "")
+                        + "or deny it."
                         if approval.steps
                         else "Approve once, approve and allow similar writes, or deny."
                     ),

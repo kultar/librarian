@@ -68,7 +68,8 @@ fact came from when it matters.
   only writes go in a plan. The first step that fails ends the plan and nothing is undone, so
   order the steps so that half a plan does no harm.
 - `status: "executed"`: it is done. `how` says why it did not wait (`grant`: a person allowed
-  writes like this before).
+  writes like this before). A plan can come back like this too, with every step in `steps`:
+  nobody had to be asked, because each of its writes was allowed already.
 - `status: "pending_approval"`: a person has been asked. Call `write_status` once with the
   `approval` id and `wait_seconds` (45 is a good value): it answers as soon as the write has
   been made or refused. Still `pending` after that? Tell the user that it waits for approval,

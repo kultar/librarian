@@ -300,7 +300,8 @@ Fixed in 0.8.1: upgrade.
 **ID** (`S...`), not its handle. It is optional: without it cards still post.
 
 **The channel fills with "ran ... under a standing grant" cards.**
-A grant covering a multi-step flow posts one card per step. `writes.announce_grants: false`
+Each write made under a grant posts one; a plan made under a grant posts one for the whole
+plan, so have the agent send a flow as a plan. `writes.announce_grants: false`
 (chart: `config.writes.announce_grants`) stops the post for every grant; the console's Grants
 page turns notices off per grant. Every use stays in the audit log and on the Activity page.
 
@@ -349,6 +350,18 @@ approver's browser had reached; a revoke stopped only that pod, and the other on
 time it used the grant, wrote it back as active; a cap on uses was a cap per pod. Upgrade.
 Then open the Grants page with *Include revoked and expired*: a grant you revoked earlier may
 be active again. Revoke it once more; it now holds on every replica.
+
+**A plan waits for a person although the agent has a grant.**
+A plan is made without asking only when a grant (or automatic approval) covers every one of
+its writes. Look at the Grants page: is each of the plan's operations named in a grant of
+that agent, with uses left for all of them today? An argument the grant keeps fixed has to be
+written in the plan with that value, not taken from an earlier step. A plan with a DELETE
+always waits. Before 0.25 every plan waited, whatever was granted: approve one such plan with
+*Approve and allow similar plans*, or give the grant ahead of time from the Grants page.
+
+**A DELETE that a grant in the config file covered now waits for a person.**
+Since 0.25 no grant covers a DELETE, as the documentation always said; the config file was the
+one way around it. Approve each one, or let the agent do the cleanup another way.
 
 **Automatic approval ran more often than its daily cap.**
 Before 0.24.1 the day's count was dropped whenever a replica tidied up its rate limits, which
