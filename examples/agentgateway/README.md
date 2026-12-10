@@ -107,5 +107,5 @@ This configuration, and the one in which the gateway signs people in, run every 
 agentgateway v1.7.0 with librarian built from `main`
 ([`tests/integration/agentgateway`](../../tests/integration/agentgateway)): tools listed and
 called, a write and a plan approved and finished, the agent card, a task followed through the
-gateway. This page was run by hand on 2026-12-01, from a clone of the `v0.24.0` tag with
-librarian 0.24.0 as published.
+gateway. This page was run by hand on 2026-12-10, from a clone of the `v0.25.0` tag with
+librarian 0.25.0 as published.

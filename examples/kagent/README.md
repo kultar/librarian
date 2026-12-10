@@ -79,7 +79,7 @@ These are the lines that give a kagent Agent librarian:
       skills:                         # optional: how to use the tools well
         - name: librarian
           source:
-            oci: ghcr.io/kultar/librarian@sha256:919938c8...
+            oci: ghcr.io/kultar/librarian@sha256:113fe596...
             path: skills/librarian
 ```
 
@@ -196,14 +196,25 @@ kubectl delete namespace librarian
 ## How this is tested
 
 By hand. No automated run covers it, because it needs a cluster with Agent Substrate and a
-key for a model. It was last run from an empty kind cluster on 2026-12-01, from a clone of
-the `v0.24.0` tag with librarian 0.24.0 as published, kagent 1.0.1 (Agent Substrate 1.0.0),
-kind 0.33 and Kubernetes 1.37.0: under a minute for the cluster, three for kagent, a minute
-and a half for steps 1 and 2, and seconds for each question. Each step on this page was run,
-the clean-up included. In the four writes asked for that day the agent sent the body the API
-takes, and both times an approval came while it could wait, it waited for it. With GitHub's
-API learned from GitHub's own description, it was also asked six times to read a source
-file: each time it asked librarian for the file as text (`accept`), not as base64 in JSON.
+key for a model. It was last run from an empty kind cluster on 2026-12-10, from a clone of
+the `v0.25.0` tag with librarian 0.25.0 as published, kagent 1.0.1 (Agent Substrate 1.0.0),
+kind 0.33 and Kubernetes 1.37.0: under a minute for the cluster, a little over three for
+kagent, and seconds for each question. Each step on this page was run, with the clean-up for
+a cluster made for it. In the nine writes and ten plans asked for that day the agent sent
+the body the API takes every time. Asked afterwards whether a write approved late had gone
+through, it looked and said so five times of six; once it answered from memory that the
+write was still waiting, although it had been made.
+
+Plans were run the same day, with the skill of 0.24.0 and with this release's. Before any
+grant a plan of two comments waited for a person. Approved with *Approve and allow similar
+plans* as the page offers it, the next plan for the same record was made at once and one
+for another record waited. With a grant given ahead of time on the console (the second
+point under [Next](#next)), five of five plans were made with nobody asked, and after the
+grant was revoked the plan waited again.
+
+With GitHub's API learned from GitHub's own description, the agent was asked six times on
+2026-12-01 (librarian 0.24.0) to read a source file: each time it asked librarian for the
+file as text (`accept`), not as base64 in JSON.
 [How kagent support is tested](../../docs/integrations.md#how-this-is-tested) says what runs
 with every commit and what does not.
 
