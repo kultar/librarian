@@ -668,10 +668,13 @@ def grants_list(
                 if g.expires_at is not None:
                     limits.append(f"until {g.expires_at:%Y-%m-%d %H:%M}")
                 state = "revoked" if g.revoked else "active"
+                held = "; ".join(
+                    f"{name} in {', '.join(where)}" for name, _, where in g.keeps() if where
+                )
                 typer.echo(
                     f"{g.id}  {state:<8} {g.agent} → {g.scope} "
-                    f"pinned={g.pinned_args or '{}'} ({', '.join(limits) or 'no limits'}; "
-                    f"by {g.created_by}, {g.source})"
+                    f"pinned={g.pinned_args or '{}'}{f' [{held}]' if held else ''} "
+                    f"({', '.join(limits) or 'no limits'}; by {g.created_by}, {g.source})"
                 )
         finally:
             await librarian.aclose()

@@ -433,16 +433,28 @@ async def test_activity_pages_show_what_agents_did(tmp_path: Path, router: Route
     ).ok
     with pytest.raises(Exception, match="unknown operation"):
         await librarian.executor.execute(CallRequest(api="tracker", operation="nope"), caller)
+    router.add(
+        "GET",
+        f"{BASE}/v1/me",
+        lambda r: httpx.Response(422, json={"message": "No <b>such</b> user"}),
+    )
+    refused = await librarian.executor.execute(
+        CallRequest(api="tracker", operation="whoami"), caller
+    )
+    assert refused.status_code == 422
     c = console(librarian)
     overview = c.get("/")
     themed(overview)
     assert "Last 7 days" in overview.text and "Recent activity" in overview.text
-    assert ">1</b><em>reads</em>" in overview.text and ">1</b><em>denied</em>" in overview.text
+    assert ">2</b><em>reads</em>" in overview.text and ">1</b><em>denied</em>" in overview.text
     page = c.get("/activity")
     themed(page)
     assert page.status_code == 200 and "Busiest APIs" in page.text
     assert "Read</td><td>agent-a <span class=muted>for kim@x.test</span>" in page.text
     assert "class=bad>Denied</td>" in page.text and "HTTP 200" in page.text
+    # A call the API refused says why, in the API's words (as text: nothing in it is markup).
+    assert "HTTP 422" in page.text
+    assert "the API said: No &lt;b&gt;such&lt;/b&gt; user" in page.text
     assert "href='/activity'" in page.text  # the nav
     scoped = c.get("/activity?api=weather")
     assert "Nothing yet" in scoped.text and "Show all" in scoped.text

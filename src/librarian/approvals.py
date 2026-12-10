@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field, model_validator
 from librarian import telemetry
 from librarian.audit import AuditEvent, AuditSink
 from librarian.calls import ArgValue, Caller, WriteRequest
-from librarian.plans import PlannedStep, PlanRequest
+from librarian.plans import PlannedStep, PlanRequest, Ref
 from librarian.registry.models import ApiEntry, Operation
 
 log = logging.getLogger(__name__)
@@ -118,6 +118,12 @@ class Grant(BaseModel):
     operations: list[str] = Field(default_factory=list[str])
     # Argument values that must match exactly; unpinned arguments are free.
     pinned_args: dict[str, str] = Field(default_factory=dict[str, str])
+    # Where a pinned argument is checked, for one that only some of the operations take
+    # (the branch that the last write of a flow moves): those operations. An argument not
+    # named here is checked in every operation, as in every grant until 0.25. A replica of
+    # an older version does not read this and checks each pinned argument in every
+    # request: to it such a grant covers less, never more.
+    pinned_in: dict[str, list[str]] = Field(default_factory=dict[str, list[str]])
     expires_at: datetime | None = None
     max_uses: int | None = None
     max_uses_per_day: int | None = None
@@ -136,6 +142,16 @@ class Grant(BaseModel):
         if not all(named):
             raise ValueError("a grant names the operations it covers")
         self.operations, self.operation = named, named[0]
+        # Kept only where it says something: for an argument this grant pins, some but
+        # not all of its operations. Anything else (an operation the grant does not
+        # cover, say) leaves the argument checked everywhere, which is the narrow reading.
+        self.pinned_in = {
+            name: held
+            for name, where in self.pinned_in.items()
+            if name in self.pinned_args
+            and (held := [op for op in named if op in where])
+            and len(held) < len(named)
+        }
         return self
 
     @property
@@ -170,9 +186,20 @@ class Grant(BaseModel):
             and self.principal.lower() != (caller.principal or "").lower()
         ):
             return False
-        return all(
-            _arg_text(request.args.get(name)) == value for name, value in self.pinned_args.items()
-        )
+        for name, value in self.pinned_args.items():
+            where = self.pinned_in.get(name)
+            if where is not None and request.operation not in where:
+                continue  # pinned in other operations of this grant: this one has no such argument
+            if _arg_text(request.args.get(name)) != value:
+                return False
+        return True
+
+    def keeps(self) -> list[tuple[str, str, list[str]]]:
+        """Each argument it keeps fixed: the name, the value, and the operations it is
+        checked in (none named: all of them)."""
+        return [
+            (name, value, self.pinned_in.get(name, [])) for name, value in self.pinned_args.items()
+        ]
 
 
 # Which approval waits for a request, by the request's fingerprint: across replicas there
@@ -211,23 +238,29 @@ def _day_key(grant: Grant) -> str:
     return f"grant-day:{_kept_as(grant)}"
 
 
-def shared_args(steps: Sequence[PlannedStep]) -> dict[str, str]:
-    """The arguments every step of a plan gives, written out and with one value: what
-    a grant for plans like it can keep fixed (`owner` and `repo`, where every step is
-    about one repository). An argument one step lacks, or takes from an earlier step's
-    answer, is not among them: a grant could not hold that step to it."""
-    shared: dict[str, str] | None = None
+def fixable_args(steps: Sequence[PlannedStep]) -> dict[str, tuple[str, list[str]]]:
+    """What a grant for plans like this one can keep fixed: each argument the plan gives
+    one value for, written out, with the operations whose steps give it. `owner` and
+    `repo`, where every step is about one repository; and the `ref` of the one step that
+    moves a branch, so that the grant is for that branch and not for every branch.
+
+    Not among them: an argument two steps give different values for, one a step takes
+    from an earlier step's answer, and one that a step of those operations leaves out. A
+    grant could not hold such a step to it."""
+    values: dict[str, set[str | None]] = {}
+    where: dict[str, list[str]] = {}
     for step in steps:
-        given = {
-            name: text
-            for name, value in step.given.items()
-            if (text := _arg_text(value)) is not None
-        }
-        if shared is None:
-            shared = given
-        else:
-            shared = {name: text for name, text in shared.items() if given.get(name) == text}
-    return shared or {}
+        for name, value in step.args.items():
+            values.setdefault(name, set()).add(None if isinstance(value, Ref) else _arg_text(value))
+            if step.operation not in where.setdefault(name, []):
+                where[name].append(step.operation)
+    fixable: dict[str, tuple[str, list[str]]] = {}
+    for name, found in values.items():
+        [text] = found if len(found) == 1 else [None]
+        given_by_all = all(name in step.args for step in steps if step.operation in where[name])
+        if text is not None and given_by_all:
+            fixable[name] = (text, where[name])
+    return fixable
 
 
 def _arg_text(value: ArgValue | None) -> str | None:
@@ -1033,23 +1066,27 @@ class ApprovalBroker:
                     else "this operation can only be approved once"
                 )
             expires_at = self.grant_expiry(grant_days)
+            pinned_in: dict[str, list[str]] = {}
             if approval.steps:
                 operations = [step.operation for step in approval.steps]
-                fixable = shared_args(approval.steps)
+                fixable = fixable_args(approval.steps)
+                pinned = {name: fixable[name][0] for name in (pin or []) if name in fixable}
+                pinned_in = {name: fixable[name][1] for name in pinned}
             else:
                 operations = [approval.operation]
-                fixable = {
+                given = {
                     name: text
                     for name, value in approval.request.args.items()
                     if (text := _arg_text(value)) is not None
                 }
-            pinned = {name: fixable[name] for name in (pin or []) if name in fixable}
+                pinned = {name: given[name] for name in (pin or []) if name in given}
             grant = Grant(
                 agent=approval.agent,
                 principal=approval.principal,
                 api=approval.api,
                 operations=operations,
                 pinned_args=pinned,
+                pinned_in=pinned_in,
                 expires_at=expires_at,
                 max_uses=grant_uses,
                 max_uses_per_day=grant_uses_per_day,
@@ -1077,6 +1114,7 @@ class ApprovalBroker:
                     extra={
                         "operations": grant.operations,
                         "pinned": pinned,
+                        "pinned_in": grant.pinned_in,
                         "days": grant_days,
                         "max_uses": grant_uses,
                         "max_uses_per_day": grant_uses_per_day,

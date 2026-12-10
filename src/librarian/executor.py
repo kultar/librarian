@@ -372,7 +372,7 @@ class Executor:
         if cred.note:
             extra["credential"] = cred.note
         if status_code >= 400:
-            extra["upstream"] = _said(data, secret)
+            extra["upstream"] = api_said(data, secret)
             log.info(
                 "%s.%s answered HTTP %s for %s: %s",
                 entry.id,
@@ -566,7 +566,7 @@ class Executor:
             )
         extra: dict[str, Any] = dict(sent)
         if status_code >= 400:
-            extra["upstream"] = _said(data, secret)
+            extra["upstream"] = api_said(data, secret)
             log.info(
                 "%s.%s answered HTTP %s to a write by %s: %s",
                 entry.id,
@@ -839,7 +839,7 @@ _TOKEN_SHAPES = re.compile(
 )
 
 
-def _said(data: Any, secret: str | None = None) -> str:
+def api_said(data: Any, secret: str | None = None) -> str:
     """What the API said in an error body: one short line, with any credential removed."""
     text = ""
     if isinstance(data, dict):
@@ -1004,7 +1004,7 @@ def _made_but_refused(
     entry: ApiEntry, auth: AuthSpec | None, data: Any, secret: str | None, *, write: bool = False
 ) -> str:
     """What to tell the caller when an API answers 401 to a credential made for the call."""
-    said = _said(data, secret)
+    said = api_said(data, secret)
     quoted = f" The API said: {said}" if said else ""
     kind = auth.type if auth is not None else "its"
     what = "the write" if write else "this request"
@@ -1080,7 +1080,7 @@ def _refusal(
     Rate limiting (429, or GitHub's 403 with the limit exhausted) is told apart from
     a permission problem so nobody goes checking token scopes when the token is fine.
     """
-    said = _said(data, secret)
+    said = api_said(data, secret)
     quoted = f" The API said: {said}" if said else ""
     what = "the write" if write else "this request"
     throttled = _throttled(status_code, headers, said)

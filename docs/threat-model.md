@@ -38,7 +38,10 @@ high-value target. This document lists what we defend against, how, and what is 
   principal, operation, arguments and body) or a matching **grant**. Agents cannot approve
   anything; approvals come only from the approval page.
 - Grants are bounded: one agent, one API, the operations named (one, or those of a flow),
-  pinned argument values, caps on uses in all and a day, and an expiry the approver chooses
+  pinned argument values (each checked in the operations that take it, so a flow's grant can
+  be for one branch; a grant read by an older replica, or one whose record names an operation
+  it does not cover, is checked more strictly, never less), caps on uses in all and a day,
+  and an expiry the approver chooses
   (until revoked is allowed unless `writes.max_grant_days` caps it); each is revocable or
   re-timed at once from the console (`librarian grants revoke` too). A grant is made on the
   approval page of a write or a plan, or ahead of time on the console by the people who may

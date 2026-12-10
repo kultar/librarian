@@ -18,6 +18,7 @@ from librarian.audit import MemoryAuditSink
 from librarian.calls import Caller, WriteRequest
 from librarian.config import ApproverSettings
 from librarian.executor import PolicyDenied
+from librarian.notifiers import slack_text, write_reply
 from librarian.registry import ApiEntry, EntryStatus, Operation
 from librarian.registry.models import Owners
 from librarian.secrets import FileSecretStore
@@ -133,6 +134,29 @@ async def test_approved_write_runs_exactly_once_with_write_key(
     # The record of the write names the approval it was made under.
     [made] = [event for event in audit.events if event.event == "write"]
     assert made.extra["approval"] == approval_id and made.status_code == 201
+
+
+async def test_a_write_the_api_refuses_says_why_in_the_apis_words(
+    librarian: Librarian, router: Router
+) -> None:
+    """The outcome is what a person reads in the channel. "HTTP 422" alone sent them to
+    the audit log for the reason."""
+    router.add(
+        "POST",
+        f"{BASE}/v1/issues/PAY-1/comments",
+        lambda r: httpx.Response(422, json={"message": "Issue is locked\n<!channel> look"}),
+    )
+    task = asyncio.create_task(librarian.write(comment(), KIM))
+    approval_id = await approve_when_open(librarian)
+    outcome = await asyncio.wait_for(task, 5)
+    assert outcome.result.status_code == 422 and not outcome.result.ok
+    approval = librarian.approvals._approvals[approval_id]  # pyright: ignore[reportPrivateUsage]
+    assert approval.state is ApprovalState.FAILED
+    assert approval.note == "HTTP 422. The API said: Issue is locked <!channel> look"
+    assert librarian.write_status(approval)["note"] == approval.note
+    reply = write_reply(approval)
+    assert reply == f":x: Approved by kim@x.test, but the write failed: {approval.note}"
+    assert "<!channel>" not in slack_text(reply)  # the API's words are text, not markup
 
 
 async def test_denied_write_is_refused(librarian: Librarian, router: Router) -> None:

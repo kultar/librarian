@@ -79,6 +79,9 @@ fact came from when it matters.
   approvers were asked. `enable_status` with the `enable_request` id says where that stands.
   When your task will need other operations of the same API too, name them in `also_needs`.
 - For a plan, `write_status` lists every step: `made`, `failed`, `not sent`, or `unknown`.
+  `note` says why a step failed, in the API's own words where it gave any, and the step's
+  `result` holds its whole answer. A failure that says the resource changed meanwhile (a
+  branch that moved) calls for reading it again and a new plan, not for the same plan again.
   `unknown` means the step may or may not have reached the API: read the state with
   `execute` before you send anything again.
 - Something you may have to repeat (a retry after an error) gets an `idempotency_key` of your

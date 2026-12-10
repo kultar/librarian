@@ -21,7 +21,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
-from librarian.approvals import ApprovalBroker, ApprovalError, WriteApproval, shared_args
+from librarian.approvals import ApprovalBroker, ApprovalError, WriteApproval, fixable_args
 from librarian.config import ApproverSettings
 from librarian.credentials import CredentialBroker, CredentialRequest
 from librarian.plans import PlannedStep, Ref
@@ -610,15 +610,24 @@ def _plan_form(
     if approval.rememberable:
         operations = list(dict.fromkeys(step.operation for step in approval.steps))
         named = ", ".join(f"<code>{e(name)}</code>" for name in operations)
+
+        def held(where: list[str]) -> str:
+            """Where an argument is kept fixed, when that is not in every write."""
+            if len(where) == len(operations):
+                return ""
+            listed = ", ".join(f"<code>{e(name)}</code>" for name in where)
+            return f" <span class=muted>in {listed}</span>"
+
         pins = "".join(
             f"<label><input type=checkbox name=pin value='{e(name)}' checked> "
-            f"keep <code>{e(name)}</code> = {e(json.dumps(value))}</label>"
-            for name, value in shared_args(approval.steps).items()
+            f"keep <code>{e(name)}</code> = {e(json.dumps(value))}{held(where)}</label>"
+            for name, (value, where) in fixable_args(approval.steps).items()
         )
         remember = f"""<div class=card><h2>Approve and allow similar plans</h2>
 <p class=muted>Lets <b>{e(approval.agent)}</b> make writes of these kinds again without
-asking{for_whom}, one at a time or as a plan: {named}. Unchecked arguments may differ; the
-request bodies may always differ. You can revoke this at any time.</p>
+asking{for_whom}, one at a time or as a plan: {named}. An argument that is kept is held in
+the writes that take it. Unchecked arguments may differ; the request bodies may always differ.
+You can revoke this at any time.</p>
 <form method=post>{hidden}<input type=hidden name=action value=grant>{pins}
 <label>For {grant_length_field(max_days)}</label>{GRANT_CAPS}
 <button class=quiet>Approve and allow similar</button></form></div>"""

@@ -114,6 +114,49 @@ def test_a_grant_names_the_operations_it_covers() -> None:
         Grant(agent="a", api="tracker", created_by=SAM)
 
 
+def test_a_pinned_argument_is_checked_in_the_operations_that_take_it() -> None:
+    """The writes of a flow do not all take the same arguments. A grant holds each to
+    its own: the issue of a comment says nothing about a write that has no issue."""
+    now = datetime.now(UTC)
+    rename = WriteRequest(api="tracker", operation="renameProject", args={"p": "PAY"})
+    flow = Grant(
+        agent="triage-bot",
+        api="tracker",
+        operations=["addComment", "renameProject"],
+        pinned_args={"key": "PAY-1"},
+        pinned_in={"key": ["addComment"]},
+        created_by=SAM,
+    )
+    assert flow.matches(comment("PAY-1"), BOT, now) and not flow.matches(comment("PAY-2"), BOT, now)
+    assert flow.matches(rename, BOT, now)
+    assert flow.keeps() == [("key", "PAY-1", ["addComment"])]
+    # Where nothing says so, a pinned argument is checked in every request: as in every
+    # grant before 0.25, and as a replica of an older version reads this one. To it the
+    # grant covers less, never more.
+    assert not flow.model_copy(update={"pinned_in": {}}).matches(rename, BOT, now)
+    kept = flow.model_dump(mode="json")
+    older = Grant.model_validate(
+        {name: kept[name] for name in kept if name not in ("operations", "pinned_in")}
+    )
+    assert older.matches(comment("PAY-1"), BOT, now)
+    assert not older.matches(comment("PAY-2"), BOT, now) and not older.matches(rename, BOT, now)
+
+    # What says nothing is not kept, and the argument is then checked everywhere: an
+    # operation the grant does not cover, an argument it does not pin, all its operations.
+    def said(where: dict[str, list[str]]) -> Grant:
+        return Grant.model_validate({**kept, "pinned_in": where})
+
+    for nothing in (
+        {"key": ["deleteIssue"]},
+        {"key": []},
+        {"p": ["renameProject"]},
+        {"key": ["renameProject", "addComment"]},
+    ):
+        assert said(nothing).pinned_in == {}, nothing
+        assert not said(nothing).matches(rename, BOT, now), nothing
+    assert said({"key": ["addComment", "deleteIssue"]}).pinned_in == {"key": ["addComment"]}
+
+
 def test_in_force_is_not_the_same_as_having_uses_left() -> None:
     now = datetime.now(UTC)
     grant = Grant(agent="a", api="x", operation="o", created_by=SAM, max_uses=1, uses=1)
@@ -162,7 +205,9 @@ async def test_a_grant_can_be_given_before_the_agent_asks(
     assert await asked(librarian, comment(text="after"))
 
 
-async def test_a_grant_given_ahead_can_keep_an_argument_fixed(librarian: Librarian) -> None:
+async def test_a_grant_given_ahead_can_keep_an_argument_fixed(
+    librarian: Librarian, router: Router, audit: MemoryAuditSink
+) -> None:
     grant = await librarian.allow_ahead(
         SAM,
         agent="triage-bot",
@@ -173,6 +218,26 @@ async def test_a_grant_given_ahead_can_keep_an_argument_fixed(librarian: Librari
     assert grant.pinned_args == {"key": "PAY-1"}
     assert not await asked(librarian, comment("PAY-1"))
     assert await asked(librarian, comment("PAY-2"))
+    # An argument is held in the writes that take it. The rename has no issue, and the
+    # comment has no project: each is held to its own.
+    await librarian.approvals.revoke_grant(grant.id, SAM)
+    grant = await librarian.allow_ahead(
+        SAM,
+        agent="triage-bot",
+        api_id="tracker",
+        operations=["addComment", "renameProject"],
+        pinned={"key": "PAY-1", "p": "PAY"},
+    )
+    assert grant.pinned_args == {"key": "PAY-1", "p": "PAY"}
+    assert grant.pinned_in == {"key": ["addComment"], "p": ["renameProject"]}
+    router.add("PUT", f"{BASE}/v1/projects/PAY", lambda r: httpx.Response(200, json={}))
+    rename = WriteRequest(api="tracker", operation="renameProject", args={"p": "PAY"})
+    assert not await asked(librarian, comment("PAY-1"))
+    assert await asked(librarian, comment("PAY-2"))
+    assert not await asked(librarian, rename)
+    assert await asked(librarian, rename.model_copy(update={"args": {"p": "OPS"}}))
+    made = [event for event in audit.events if event.event == "grant_created"]
+    assert made[-1].extra["pinned_in"] == {"key": ["addComment"], "p": ["renameProject"]}
     # For one person only, when the agent acts for people.
     await librarian.approvals.revoke_grant(grant.id, SAM)
     await librarian.allow_ahead(
@@ -206,9 +271,9 @@ async def test_what_cannot_be_granted_ahead_is_refused_with_the_reason(
     assert "getIssue is not enabled for writes" in await refused(operations=["getIssue"])
     told = await refused(operations=["addComment", "deleteIssue"])
     assert "deleteIssue is approved each time" in told and "no grant covers it" in told
-    # An operation that does not take the argument could not be held to it.
-    told = await refused(operations=["addComment", "renameProject"], pinned={"key": "PAY-1"})
-    assert "renameProject takes no argument 'key'" in told
+    # An argument none of the chosen writes takes would hold nothing to anything.
+    told = await refused(operations=["renameProject"], pinned={"key": "PAY-1"})
+    assert "none of the chosen operations takes an argument 'key'" in told
     assert "a cap on uses is 1 or more" in await refused(uses=0)
     assert "a cap on uses is 1 or more" in await refused(uses_per_day=-3)
     assert "lasts at least a day" in await refused(days=0)
@@ -263,6 +328,9 @@ async def test_the_console_gives_a_grant_ahead_of_time(
     assert "value='deleteIssue'" not in form and "value='getIssue'" not in form
     assert "1 other write of this API cannot be ticked" in form
     assert "name='pin.key'" in form and "name='pin.p'" in form
+    # No write takes both: the form says which one each argument is part of.
+    assert "<code>key</code> <span class=muted>in addComment</span> <input name='pin.key'" in form
+    assert "<code>p</code> <span class=muted>in renameProject</span> <input name='pin.p'" in form
     assert "name=max_uses_per_day" in form and "<option value=30 selected>" in form
     assert "<option value='triage-bot'>" not in form  # nobody by that name is known yet
 
@@ -309,6 +377,7 @@ async def test_a_grant_for_a_flow_is_one_line_and_one_revoke(librarian: Libraria
             "api": "tracker",
             "agent": "triage-bot",
             "op": ["addComment", "renameProject"],
+            "pin.key": "PAY-1",
             "days": "never",
         },
     )
@@ -319,6 +388,8 @@ async def test_a_grant_for_a_flow_is_one_line_and_one_revoke(librarian: Libraria
     assert grant.expires_at is None
     listed = c.get("/grants").text
     assert "tracker: <code>addComment</code>, <code>renameProject</code>" in listed
+    # What it keeps fixed, and in which of its writes.
+    assert "<code>key</code> = &quot;PAY-1&quot; <span class=muted>in addComment</span>" in listed
     assert listed.count("/revoke") == 1
     revoked = c.post(f"/grants/{grant.id}/revoke", data={"t": form_token(librarian)})
     assert "must ask again for tracker: <code>addComment</code>" in revoked.text
@@ -333,14 +404,14 @@ async def test_a_form_that_cannot_be_granted_comes_back_with_what_was_typed(
         "t": form_token(librarian),
         "api": "tracker",
         "agent": "<b>bot</b>",
-        "op": ["addComment", "renameProject"],
+        "op": ["renameProject"],
         "pin.key": "PAY-1",
         "days": "30",
     }
     back = c.post("/grants/new", data=typed)
     themed(back)
     assert back.status_code == 400
-    assert "renameProject takes no argument &#x27;key&#x27;" in back.text
+    assert "none of the chosen operations takes an argument &#x27;key&#x27;" in back.text
     assert "value='&lt;b&gt;bot&lt;/b&gt;'" in back.text and "<b>bot</b>" not in back.text
     assert "value='PAY-1'" in back.text
     assert "name=op value='renameProject' checked" in back.text
@@ -409,6 +480,8 @@ def test_the_cli_lists_what_a_grant_covers(tmp_path: Any, router: Router) -> Non
                 agent="triage-bot",
                 api="tracker",
                 operations=["addComment", "renameProject"],
+                pinned_args={"key": "PAY-1"},
+                pinned_in={"key": ["addComment"]},
                 created_by=SAM,
                 max_uses_per_day=9,
             )
@@ -427,6 +500,6 @@ def test_the_cli_lists_what_a_grant_covers(tmp_path: Any, router: Router) -> Non
     listed = runner.invoke(app, ["grants", "list", "--config", str(config)])
     assert listed.exit_code == 0, listed.output
     assert f"{grant_id}  active   triage-bot → tracker: addComment, renameProject" in listed.output
-    assert "0/9 today" in listed.output
+    assert "pinned={'key': 'PAY-1'} [key in addComment] (0/9 today" in listed.output
     revoked = runner.invoke(app, ["grants", "revoke", grant_id, "--config", str(config)])
     assert f"revoked {grant_id}: triage-bot → tracker: addComment, renameProject" in revoked.output

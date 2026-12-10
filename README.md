@@ -709,7 +709,7 @@ kagent, an API learned on the spot and a change approved on its page. In stills:
 </p>
 
 <p align="center">
-<img src="https://raw.githubusercontent.com/kultar/librarian/main/site/assets/screens/grant-ahead.png" alt="The console page that gives an agent a grant ahead of time: the agent's name, the writes of the API with five ticked and merging left unticked, and the owner and repository kept fixed" width="380"><br>
+<img src="https://raw.githubusercontent.com/kultar/librarian/main/site/assets/screens/grant-ahead.png" alt="The console page that gives an agent a grant ahead of time: the agent's name, the writes of the API with five ticked and merging left unticked, and the arguments that can be kept fixed, each with the writes that take it, the owner and the repository filled in" width="380"><br>
 <em>Allowing an agent ahead of time: it may open pull requests in one repository without asking, and not merge them.</em>
 </p>
 
@@ -721,7 +721,8 @@ waiting on a person (keys to add, writes to approve or enable, learned APIs and 
 standing grants, the people signed in to per-person APIs, each person's own sign-ins, and
 **activity**: what agents did in the last seven days (reads, writes, denials, plain-language
 requests answered from a recipe versus by the model, bytes fetched), the busiest APIs, and the
-recent events for the whole deployment or one API. Activity needs the database; it keeps
+recent events for the whole deployment or one API (a call the API refused says why, in the
+API's words). Activity needs the database; it keeps
 `audit_retention_days` (30) of events, while the audit stream keeps everything. The console shows credential
 *references* only, never values. From there a signed-in approver can **give an agent a grant
 ahead of time**, **revoke a grant**,
@@ -792,8 +793,12 @@ similar* saves a **grant**: that agent makes writes of that operation again with
 the argument values the approver chooses kept fixed, for a length of their choosing from a day
 to until revoked, and with optional caps on its uses in all and a day. On a plan's page it is
 *approve and allow similar plans*: the grant then covers the plan's operations, one at a time
-or as a plan. A DELETE is approved by a person each time: no grant covers one, from the config
-file either. The task waits in `AUTH_REQUIRED` and completes on its own after the decision.
+or as a plan. An argument is kept fixed in the writes that take it: the repository in all of
+them, the branch in the one write that moves a branch. A DELETE is approved by a person each
+time: no grant covers one, from the config file either. The task waits in `AUTH_REQUIRED` and
+completes on its own after the decision. What the API answered a write it refused is quoted in
+the outcome, in the channel and for the agent: `HTTP 422. The API said: Update is not a fast
+forward`.
 A write asked for again while it waits is the same request, with one card, whichever replica is
 asked; of two decisions made at the same moment, the first is the decision.
 Grants are adjusted or revoked from the console's Grants page at any time; `writes.max_grant_days`
@@ -809,7 +814,8 @@ identity provider names it (the chart's `oauth2Proxy.approverGroup`). The Slack 
 of its flow in turn, with someone to find each time. On the console's Grants page, *Allow an
 agent ahead of time* gives it a grant before it asks: the agent (by the name on approval pages
 and in Activity, such as `kagent/notes-agent`), the API, the writes ticked among those that are
-enabled, the arguments kept fixed (one repository, say), a length and caps. It is the grant an
+enabled, the arguments kept fixed (one repository, one branch: each in the writes that take
+it), a length and caps. It is the grant an
 approval page makes, given by the same people (not where `writes.approvers` is `requester`), and
 stands on the Grants page as one line with one *Revoke*. Like every grant it comes after the
 agent's own rules (`write_apis`, [limits](#limits-inside-an-api)), and it does not look at the
@@ -900,7 +906,10 @@ What holds for a plan:
   page shows each request where it will go, with its body, and marks what an earlier step
   will supply. The approver approves exactly this plan (a plan changed anywhere is another
   plan), or approves it and allows plans like it: a grant for its operations, with the
-  arguments all its steps share kept fixed. Against the write rate limit a plan counts as as
+  arguments the plan gives one value for kept fixed in the writes that take them. That is
+  the repository of every step, and the branch or pull request of the one step that names
+  it, so that approving a push to one branch does not allow pushes to the others; untick
+  one to leave it free. Against the write rate limit a plan counts as as
   many writes as it has steps, so `writes.rate_limit_per_minute` (10 by default) is also the
   longest plan an agent can ask for.
 - **Where a grant or automatic approval covers every one of its writes, nobody is asked** and

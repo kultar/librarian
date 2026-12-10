@@ -127,7 +127,11 @@ is removed, so write the value in, or ask for the delete on its own once the id 
 The plan was approved and ended at that step. What follows says why, and which steps were
 made before it; nothing is undone, and the steps after it were not sent. `write_status`
 gives each step's state and answer.
-- *did not succeed: HTTP 422*: the API refused that step. Its answer is in the step's result.
+- *did not succeed: HTTP 422. The API said: ...*: the API refused that step, and that is its
+  reason in its own words (from 0.25; before that only the status was quoted, and the reason
+  was in the step's result and in the audit record). Its whole answer is in the step's
+  result. For a commit flow, *Update is not a fast forward* means the branch moved after the
+  plan was written: read the branch again and ask for a new plan.
 - *could not be prepared: what step 'blob' answered has no 'sha'*: an earlier step did not
   answer what a reference expected. Look at that step's answer and correct the reference.
 - *is no longer allowed: ...*: checked again just before it was sent, the step would be
@@ -355,8 +359,10 @@ be active again. Revoke it once more; it now holds on every replica.
 A plan is made without asking only when a grant (or automatic approval) covers every one of
 its writes. Look at the Grants page: is each of the plan's operations named in a grant of
 that agent, with uses left for all of them today? An argument the grant keeps fixed has to be
-written in the plan with that value, not taken from an earlier step. A plan with a DELETE
-always waits. Before 0.25 every plan waited, whatever was granted: approve one such plan with
+written in the plan with that value, not taken from an earlier step. The Grants page says
+which of its writes an argument is kept fixed in: a grant made from a plan for one branch or
+one pull request does not cover the next one, unless that argument was unticked when it was
+given. A plan with a DELETE always waits. Before 0.25 every plan waited, whatever was granted: approve one such plan with
 *Approve and allow similar plans*, or give the grant ahead of time from the Grants page.
 
 **A DELETE that a grant in the config file covered now waits for a person.**

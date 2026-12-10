@@ -74,7 +74,7 @@ from librarian.docs import (
 from librarian.drift import Change, diff, only_bodies, proposed_update, told, worst
 from librarian.enablement import EnableState, EnableWriteBroker, EnableWriteRequest
 from librarian.errors import ApiUnavailable, LibrarianError
-from librarian.executor import CredentialMissing, Executor, PolicyDenied
+from librarian.executor import CredentialMissing, Executor, PolicyDenied, api_said
 from librarian.finddocs import (
     SearchDidNotRun,
     Searcher,
@@ -1120,7 +1120,7 @@ class Librarian:
                     await self.approvals.finish(approval, False, approval.result, note)
                 raise WriteRefused(f"plan stopped: {note}") from None
             if not result.ok:
-                why = (result.error or f"HTTP {result.status_code}").rstrip(".")
+                why = why_not(result).rstrip(".")
                 note = await stopped(index, f"did not succeed: {why}.")
                 return WriteOutcome(
                     result,
@@ -1542,7 +1542,7 @@ class Librarian:
             log.error("approved write %s: %s", approval.id, note)
             await self.approvals.finish(approval, False, None, note)
             raise WriteRefused(note) from None
-        note = "done" if result.ok else (result.error or f"HTTP {result.status_code}")
+        note = "done" if result.ok else why_not(result)
         try:
             stored = result.model_dump(mode="json")
             if len(json.dumps(stored, default=str)) > 65_536:
@@ -2651,19 +2651,22 @@ class Librarian:
                 )
             chosen.append(op)
         fixed: dict[str, str] = {}
+        fixed_in: dict[str, list[str]] = {}
         for name, value in (pinned or {}).items():
             value = value.strip()
             if not value:
                 continue
             if len(value) > 500:
                 raise LibrarianError(f"the value for {name} is too long")
-            without = [op.id for op in chosen if name not in {p.name for p in op.parameters}]
-            if without:
+            # Held in the operations that take it: a branch in the write that moves one,
+            # not in the write that makes a commit, which has no such argument.
+            takers = [op.id for op in chosen if name in {p.name for p in op.parameters}]
+            if not takers:
                 raise LibrarianError(
-                    f"{without[0]} takes no argument {name!r}, so it could not be held to "
-                    "it: untick the operation, or leave that argument free"
+                    f"none of the chosen operations takes an argument {name!r}, so nothing "
+                    "could be held to it: leave it empty"
                 )
-            fixed[name] = value
+            fixed[name], fixed_in[name] = value, takers
         for cap in (uses, uses_per_day):
             if cap is not None and cap < 1:
                 raise LibrarianError("a cap on uses is 1 or more")
@@ -2678,6 +2681,7 @@ class Librarian:
                 api=entry.id,
                 operations=[op.id for op in chosen],
                 pinned_args=fixed,
+                pinned_in=fixed_in,
                 expires_at=expires_at,
                 max_uses=uses,
                 max_uses_per_day=uses_per_day,
@@ -2694,6 +2698,7 @@ class Librarian:
                 extra={
                     "operations": grant.operations,
                     "pinned": fixed,
+                    "pinned_in": grant.pinned_in,
                     "days": days,
                     "max_uses": uses,
                     "max_uses_per_day": uses_per_day,
@@ -3488,6 +3493,17 @@ def plan_steps(approval: WriteApproval) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def why_not(result: CallResult) -> str:
+    """Why a write the API answered did not succeed, in a line for a person and for the
+    agent: what librarian makes of the answer where it makes something of it, else the
+    status and what the API itself said. Without that a person reads "HTTP 422" in the
+    channel and has to go to the audit log for the reason."""
+    if result.error:
+        return result.error
+    said = api_said(result.data)
+    return f"HTTP {result.status_code}" + (f". The API said: {said}" if said else "")
 
 
 def _where(exc: BaseException) -> str:

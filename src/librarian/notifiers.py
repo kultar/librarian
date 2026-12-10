@@ -335,7 +335,8 @@ class SlackNotifier(Notifier):
             more = (
                 " All were made, in order."
                 if approval_like.state is ApprovalState.EXECUTED
-                else f" It stopped: {(approval_like.note or 'no reason recorded')[:300]}"
+                # Room for the API's own words and for what was made before the step.
+                else f" It stopped: {(approval_like.note or 'no reason recorded')[:600]}"
             )
         else:
             did = f"ran `{approval_like.operation}`"

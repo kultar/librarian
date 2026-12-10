@@ -13,7 +13,6 @@ from __future__ import annotations
 import hmac
 import html
 import json
-from collections import Counter
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -359,6 +358,9 @@ def _event_detail(event: AuditEvent) -> str:
             parts.append(_n(int(calls), "call"))
     elif event.detail:
         parts.append(event.detail)
+    said = event.extra.get("upstream")  # what the API answered a call it refused with
+    if said:
+        parts.append(f"the API said: {said}")
     return e(", ".join(parts))
 
 
@@ -706,15 +708,16 @@ def _known_agents(librarian: Librarian) -> list[str]:
     return sorted(names - {"", "anonymous"})
 
 
-def _fixable(ops: list[Operation]) -> list[str]:
+def _fixable(ops: list[Operation]) -> list[tuple[str, list[str]]]:
     """The arguments a grant for some of these operations could keep fixed: those of
-    the request's address, the most widely taken first."""
-    taken: Counter[str] = Counter()
+    the request's address, the most widely taken first, each with the operations that
+    take it."""
+    taken: dict[str, list[str]] = {}
     for op in ops:
         for param in op.parameters:
             if param.location in (ParamLocation.PATH, ParamLocation.QUERY):
-                taken[param.name] += 1
-    return [name for name, _ in sorted(taken.items(), key=lambda item: (-item[1], item[0]))][:10]
+                taken.setdefault(param.name, []).append(op.id)
+    return sorted(taken.items(), key=lambda item: (-len(item[1]), item[0]))[:10]
 
 
 def _grant_ahead_page(
@@ -762,10 +765,19 @@ one at a time or as a plan, without a card each time. Choose the API.</p>{listin
         "</span></label>"
         for op in ops
     )
+
+    def taken_by(where: list[str]) -> str:
+        """Which writes an argument is part of, when that is not all of them."""
+        if len(where) == len(ops):
+            return ""
+        more = f" and {len(where) - 3} more" if len(where) > 3 else ""
+        return f" <span class=muted>in {e(', '.join(where[:3]))}{more}</span>"
+
     pins = "".join(
-        f"<label><code>{e(name)}</code> <input name='pin.{e(name)}' maxlength=500 "
-        f"value='{was('pin.' + name)}' placeholder='any value' aria-label='{e(name)}'></label>"
-        for name in _fixable(ops)
+        f"<label><code>{e(name)}</code>{taken_by(where)} <input name='pin.{e(name)}' "
+        f"maxlength=500 value='{was('pin.' + name)}' placeholder='any value' "
+        f"aria-label='{e(name)}'></label>"
+        for name, where in _fixable(ops)
     )
     agents = "".join(f"<option value='{e(name)}'>" for name in _known_agents(librarian))
     err = f"<p class=err>{e(error)}</p>" if error else ""
@@ -791,9 +803,10 @@ placeholder='as on approval pages and in Activity, such as kagent/notes-agent'><
 placeholder='anyone, or nobody (leave empty)'></label></div>
 <div class=card><h2>Which writes</h2>
 <p class=muted>Tick what the agent may do without asking.{others}</p>{ticks}</div>
-<div class=card><h2>Kept fixed</h2><p class=muted>A value typed here is what every such write
-must have for that argument: one repository, one project. Left empty, the argument is free.
-The request body is never held to anything, so tick only writes whose worst case you accept.</p>
+<div class=card><h2>Kept fixed</h2><p class=muted>A value typed here is what each of these
+writes that takes the argument must have for it: one repository, one project, one branch. Left
+empty, the argument is free. The request body is never held to anything, so tick only writes
+whose worst case you accept.</p>
 {pins or "<p class=empty>These operations take no arguments in their address.</p>"}</div>
 <div class=card><h2>For how long</h2>
 <label>For {grant_length_field(librarian.approvals.max_grant_days, selected=30)}</label>
@@ -804,7 +817,9 @@ def _pins(grant: Grant) -> str:
     if not grant.pinned_args:
         return "<span class=muted>any arguments</span>"
     return ", ".join(
-        f"<code>{e(k)}</code> = {e(json.dumps(v))}" for k, v in grant.pinned_args.items()
+        f"<code>{e(name)}</code> = {e(json.dumps(value))}"
+        + (f" <span class=muted>in {e(', '.join(where))}</span>" if where else "")
+        for name, value, where in grant.keeps()
     )
 
 

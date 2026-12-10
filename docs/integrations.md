@@ -455,7 +455,9 @@ console's Grants page, *Allow an agent ahead of time* gives the Agent (`payments
 a grant for the writes of its flow on one API, with the arguments you fix (one repository),
 for as long as you choose. It then makes them without asking, one at a time or as a plan, and
 everything else it asks for still waits for a person. Approving one of its plans with *Approve
-and allow similar plans* makes the same grant.
+and allow similar plans* makes such a grant from the plan. As the page offers it, that grant
+is for the plan's branch and pull request as well as its repository: untick those two to
+allow the flow on any branch.
 
 **What kagent says about the person.** With kagent's token propagation switched on
 (`config.runtimeDefaults.tokenPropagation.enabled=true` when installing it), the agent's

@@ -18,7 +18,13 @@ from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from librarian.approvals import ApprovalError, ApprovalState, Grant, WriteApproval, shared_args
+from librarian.approvals import (
+    ApprovalError,
+    ApprovalState,
+    Grant,
+    WriteApproval,
+    fixable_args,
+)
 from librarian.audit import MemoryAuditSink
 from librarian.calls import Caller, Limits, WriteRequest
 from librarian.errors import ApiUnavailable
@@ -326,12 +332,14 @@ async def test_a_step_that_fails_ends_the_plan_and_says_what_was_made(
         ("branch", "not sent"),
         ("pull", "not sent"),
     ]
+    # Why, in the API's own words: this sentence is all a person gets to read.
     assert outcome.message == (
-        "Plan stopped: step 3 of 5 (commit) did not succeed: HTTP 422. The steps before it "
-        "were made and are not undone: blob, tree."
+        "Plan stopped: step 3 of 5 (commit) did not succeed: HTTP 422. The API said: tree is "
+        "not valid. The steps before it were made and are not undone: blob, tree."
     )
     approval = next(iter(librarian.approvals._approvals.values()))  # pyright: ignore[reportPrivateUsage]
     assert approval.state is ApprovalState.FAILED and "blob, tree" in (approval.note or "")
+    assert f"Plan stopped: {librarian.write_status(approval)['note']}" == outcome.message
     assert len(approval.step_results) == 3
 
 
@@ -501,6 +509,24 @@ async def test_a_key_the_api_sends_back_is_not_kept_or_passed_on(
     assert WRITE_KEY not in approval.model_dump_json() + json.dumps(outcome.steps)
     # What the next step was given in its place is what the agent was shown.
     assert forge.received[1][1]["tree"] == [{"path": "NOTES.md", "sha": "[redacted]"}]
+
+
+async def test_what_the_api_said_is_quoted_without_a_key_in_it(
+    librarian: Librarian, forge: Forge
+) -> None:
+    """The reason a step was refused goes to the channel in the API's words. Those words
+    are the API's to choose: a key in them, ours or anyone's, is not passed on."""
+    forge.fail["/trees"] = httpx.Response(
+        422,
+        json={"message": f"Bad credentials {WRITE_KEY}\nfor ghp_{'a' * 30}: " + "x" * 400},
+    )
+    task = asyncio.create_task(librarian.plan(a_plan(), AGENT))
+    outcome = await decided(librarian, task)
+    approval = next(iter(librarian.approvals._approvals.values()))  # pyright: ignore[reportPrivateUsage]
+    told = outcome.message + (approval.note or "") + write_reply(approval)
+    assert WRITE_KEY not in told and "ghp_" not in told and "\n" not in told
+    assert "did not succeed: HTTP 422. The API said: Bad credentials [redacted] for" in told
+    assert len(approval.note or "") < 400  # cut short: a line, not the API's whole answer
 
 
 async def test_a_step_is_checked_again_with_the_values_it_was_filled_with(
@@ -732,7 +758,8 @@ async def test_the_card_and_the_reply_describe_the_plan(librarian: Librarian, fo
     assert stopped is not None
     assert write_reply(stopped) == (
         ":x: Approved by leads@x.test, but the plan stopped: step 4 of 5 (branch) did not "
-        "succeed: HTTP 409. The steps before it were made and are not undone: blob, tree, commit."
+        "succeed: HTTP 409. The API said: Reference already exists. The steps before it were "
+        "made and are not undone: blob, tree, commit."
     )
 
 
@@ -1259,9 +1286,12 @@ async def test_the_channel_is_told_once_about_a_plan_under_a_grant(
     forge.fail["/refs"] = httpx.Response(409, json={"message": "Reference already exists"})
     stopped = await asyncio.wait_for(librarian.plan(a_plan(reason="once more"), AGENT), 5)
     assert stopped.message.startswith("Plan stopped: step 4 of 5 (branch) did not succeed")
-    assert (
-        len(posted) == 2
-        and "(use 10). It stopped: step 4 of 5 (branch) did not succeed" in posted[1]
+    # Under a grant nobody saw the plan beforehand: this message is where a person learns
+    # that it stopped, why (in the API's words) and what was made before that.
+    assert len(posted) == 2 and posted[1].endswith(
+        "(use 10). It stopped: step 4 of 5 (branch) did not succeed: HTTP 409. The API said: "
+        "Reference already exists. The steps before it were made and are not undone: blob, "
+        "tree, commit."
     )
     # A write sent alone under the same grant is named by what it was, not by the first
     # of the grant's operations.
@@ -1571,18 +1601,32 @@ def test_what_a_grant_for_plans_like_this_one_can_keep_fixed() -> None:
     def planned(*found: dict[str, Any]) -> list[PlannedStep]:
         return [PlannedStep.model_validate(step) for step in found]
 
-    assert shared_args(planned(*steps())) == {"owner": "acme", "repo": "payments"}
-    # Not an argument one step lacks, has another value for, or takes from an earlier step.
-    label = {
-        "id": "label",
-        "operation": "labelPull",
-        "args": {**WHERE, "number": {"$from": "pull.number"}},
+    assert fixable_args(planned(*steps())) == {
+        "owner": ("acme", FLOW),
+        "repo": ("payments", FLOW),
     }
+    # An argument only one of the writes takes can be kept as well, in that write: the
+    # pull request a label goes on, the branch that a flow moves.
+    label = {"id": "label", "operation": "labelPull", "args": {**WHERE, "number": 12}}
+    found = fixable_args(planned(*steps(), label))
+    assert found["number"] == ("12", ["labelPull"])
+    assert found["owner"] == ("acme", [*FLOW, "labelPull"])
+    # Not one that a step takes from an earlier step's answer,
+    later = {**label, "args": {**WHERE, "number": {"$from": "pull.number"}}}
+    assert set(fixable_args(planned(*steps(), later))) == {"owner", "repo"}
+    assert set(fixable_args(planned(*steps(), label, {**later, "id": "again"}))) == {
+        "owner",
+        "repo",
+    }
+    # or that two steps give different values for,
     elsewhere = {"id": "other", "operation": "createBlob", "args": {**WHERE, "repo": "website"}}
-    assert shared_args(planned(*steps(), label)) == {"owner": "acme", "repo": "payments"}
-    assert shared_args(planned(*steps(), elsewhere)) == {"owner": "acme"}
-    assert shared_args(planned(label)) == {"owner": "acme", "repo": "payments"}
-    assert shared_args([]) == {}
+    assert set(fixable_args(planned(*steps(), elsewhere))) == {"owner"}
+    second = {**label, "id": "second", "args": {**WHERE, "number": 13}}
+    assert "number" not in fixable_args(planned(*steps(), label, second))
+    # or that one step of an operation gives and another step of it leaves out.
+    bare = {**label, "id": "bare", "args": WHERE}
+    assert "number" not in fixable_args(planned(*steps(), label, bare))
+    assert fixable_args([]) == {}
 
 
 async def test_approving_a_plan_can_allow_plans_like_it(librarian: Librarian, forge: Forge) -> None:
@@ -1612,6 +1656,7 @@ async def test_approving_a_plan_can_allow_plans_like_it(librarian: Librarian, fo
     [grant] = librarian.approvals.grants()
     assert grant.operations == FLOW and grant.operation == "createBlob"
     assert grant.pinned_args == {"owner": "acme", "repo": "payments"}
+    assert grant.pinned_in == {}  # every write of the plan takes both
     assert (grant.max_uses, grant.max_uses_per_day, grant.uses) == (None, 20, 0)
     assert grant.expires_at is not None
     assert timedelta(days=29) < grant.expires_at - datetime.now(UTC) <= timedelta(days=30)
@@ -1637,6 +1682,82 @@ async def test_approving_a_plan_can_allow_plans_like_it(librarian: Librarian, fo
     )
     assert isinstance(there, WriteApproval) and isinstance(label, WriteApproval)
     assert len(forge.received) == 11
+
+
+async def test_plans_like_it_are_about_the_same_pull_request_unless_the_approver_says_otherwise(
+    librarian: Librarian, forge: Forge, router: Router, audit: MemoryAuditSink
+) -> None:
+    """A plan's last write often has an argument the others lack: the branch it moves,
+    the pull request it changes. A grant for plans like it keeps that fixed too, in that
+    write. Otherwise approving one push to one branch would allow pushes to all of them."""
+    librarian.policy.write_rate_limiter.per_minute = 1000  # as in `granted`
+    label = {
+        "id": "label",
+        "operation": "labelPull",
+        "args": {**WHERE, "number": 12},
+        "body": {"labels": ["notes"]},
+    }
+    flow = [*steps(), label]
+    task = asyncio.create_task(librarian.plan(a_plan(steps=flow), AGENT))
+    [approval] = await waiting(librarian)
+    link = librarian.approvals.link(approval).removeprefix(librarian.settings.public_url)
+    c = page_client(librarian)
+    page = c.get(link).text
+    offered = page[page.index("Approve and allow similar plans") :]
+    # Offered and ticked: what every write takes, and what one write takes, with where.
+    assert "name=pin value='owner' checked> keep <code>owner</code> = &quot;acme&quot;</label>" in (
+        offered
+    )
+    assert (
+        "name=pin value='number' checked> keep <code>number</code> = &quot;12&quot; "
+        "<span class=muted>in <code>labelPull</code></span></label>"
+    ) in offered
+    assert "is held in the writes that take it. Unchecked" in " ".join(offered.split())
+    done = c.post(
+        link.split("?")[0],
+        data={
+            "t": link.split("t=")[1],
+            "action": "grant",
+            "pin": ["owner", "repo", "number"],
+            "days": "7",
+        },
+    )
+    assert done.status_code == 200, done.text
+    await asyncio.wait_for(task, 5)
+    [grant] = librarian.approvals.grants()
+    assert grant.pinned_args == {"owner": "acme", "repo": "payments", "number": "12"}
+    assert grant.pinned_in == {"number": ["labelPull"]}
+    [made] = [event for event in audit.events if event.event == "grant_created"]
+    assert made.extra["pinned_in"] == {"number": ["labelPull"]}
+
+    # The same plan again needs nobody: the five writes that have no pull request are
+    # not held to one.
+    again = await asyncio.wait_for(librarian.plan(a_plan(steps=flow), AGENT), 5)
+    assert again.how == "grant" and len(forge.received) == 12
+    # Another pull request: a person is asked, for the plan and for that write alone.
+    other = {**label, "args": {**WHERE, "number": 13}}
+    asked = await asks(librarian, a_plan(steps=[*steps(), other]))
+    await librarian.approvals.deny(asked.id, "leads@x.test")
+
+    def labelling(number: int) -> WriteRequest:
+        return WriteRequest(
+            api="forge", operation="labelPull", args={**WHERE, "number": number}, body={}
+        )
+
+    alone = await librarian._start_write(labelling(13), AGENT)  # pyright: ignore[reportPrivateUsage]
+    assert isinstance(alone, WriteApproval) and len(forge.received) == 12
+    await librarian.approvals.deny(alone.id, "leads@x.test")
+    assert (await asyncio.wait_for(librarian.write(labelling(12), AGENT), 5)).how == "grant"
+
+    # Left unticked, the pull request is free: the approver's choice, said on the page.
+    await librarian.approvals.revoke_grant(grant.id, "leads@x.test")
+    approval = await asks(librarian, a_plan(steps=flow))
+    await librarian.approvals.approve(
+        approval.id, "leads@x.test", remember=True, pin=["owner", "repo"]
+    )
+    router.add("POST", f"{FORGE_URL}/repos/acme/payments/pulls/13/labels", forge.handle)
+    forge.answers["/pulls/13/labels"] = {"labels": ["notes"]}
+    assert (await asyncio.wait_for(librarian.write(labelling(13), AGENT), 5)).how == "grant"
 
 
 async def test_arguments_left_unticked_are_free_in_plans_like_it(
