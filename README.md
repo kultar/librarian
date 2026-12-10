@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.24)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.25)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.24.1
+docker pull ghcr.io/kultar/librarian:0.25.0
 ```
 
 ### What happens on a request
@@ -1475,8 +1475,11 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   console (the agent, the API, the writes, the arguments kept fixed, a length, caps), or
   with *approve and allow similar plans* on a plan's page; and a plan is made without asking
   when a grant or automatic approval covers every one of its writes, where every plan used
-  to wait. Revoking the grant stops a plan under way before its next step. No grant covers
-  a DELETE any more, one from the config file included
+  to wait. Revoking the grant stops a plan under way before its next step. A grant made
+  from a plan keeps each write's own arguments fixed, so it is for that plan's branch and
+  pull request unless the approver unticks them. No grant covers a DELETE any more, one from
+  the config file included. And the outcome of a write the API refused quotes the API, in
+  the channel, for the agent and in the console's Activity
 
 ### Next
 

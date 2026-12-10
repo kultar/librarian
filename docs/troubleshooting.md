@@ -362,8 +362,9 @@ that agent, with uses left for all of them today? An argument the grant keeps fi
 written in the plan with that value, not taken from an earlier step. The Grants page says
 which of its writes an argument is kept fixed in: a grant made from a plan for one branch or
 one pull request does not cover the next one, unless that argument was unticked when it was
-given. A plan with a DELETE always waits. Before 0.25 every plan waited, whatever was granted: approve one such plan with
-*Approve and allow similar plans*, or give the grant ahead of time from the Grants page.
+given. A plan with a DELETE always waits. Before 0.25 every plan waited, whatever was
+granted: approve one such plan with *Approve and allow similar plans*, or give the grant
+ahead of time from the Grants page.
 
 **A DELETE that a grant in the config file covered now waits for a person.**
 Since 0.25 no grant covers a DELETE, as the documentation always said; the config file was the

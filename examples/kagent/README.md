@@ -37,7 +37,7 @@ kagent's agents think with; librarian needs no model here.
 ## 1. Install librarian
 
 ```bash
-helm install librarian oci://ghcr.io/kultar/charts/librarian --version 0.24.1 \
+helm install librarian oci://ghcr.io/kultar/charts/librarian --version 0.25.0 \
   --namespace librarian --create-namespace -f values.yaml
 kubectl -n librarian rollout status deploy/librarian
 kubectl -n librarian get remotemcpservers
