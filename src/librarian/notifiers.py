@@ -490,12 +490,16 @@ class SlackNotifier(Notifier):
         user = await self._user_id(request.principal)
         if user is None or str(request.state) == "pending":
             return
-        done = {"connected": ":white_check_mark: Signed in", "denied": ":no_entry: Not signed in"}
-        text = done.get(str(request.state), f":hourglass: {request.state}")
-        await self._call(
-            "chat.postMessage",
-            {"channel": user, "text": f"{text} to {request.api_name}; your agent carries on."},
-        )
+        api = request.api_name
+        text = {
+            "connected": f":white_check_mark: Signed in to {api}; your agent carries on.",
+            "denied": f":no_entry: Not signed in to {api}. Your agent was told.",
+            "expired": (
+                f":hourglass: The sign-in link for {api} ran out. You get a new one the next "
+                "time your agent needs it."
+            ),
+        }.get(str(request.state), f":hourglass: {api}: {request.state}")
+        await self._call("chat.postMessage", {"channel": user, "text": text})
 
     async def _user_id(self, email: str) -> str | None:
         await self._user_mention(email)  # looks the person up, once

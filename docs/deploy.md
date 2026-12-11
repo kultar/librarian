@@ -526,6 +526,11 @@ counts on the others from their next write, and so does *Revoke*. A grant's use 
 day's cap of automatic approval are counted there, once for all replicas. A write waits for a
 person once, whichever replica was asked for it, and the console lists what every replica knows.
 
+The same holds for the other things that wait on a person. A key is asked for once per API,
+and a person is asked to sign in once per API, also when two replicas are asked at the same
+moment (an agent's two calls, sent side by side). Whichever replica the answer reaches, every
+task that waited carries on within a couple of seconds.
+
 ## Running it
 
 - **Upgrades**: bump `image.tag`, then `helm upgrade librarian oci://ghcr.io/kultar/charts/librarian

@@ -197,6 +197,9 @@ high-value target. This document lists what we defend against, how, and what is 
 - Only the person themselves can use their sign-in link (the proxy identity must match the
   principal; the link is one-time and expires in 30 minutes). The OAuth `state` carries the
   link token, and PKCE binds the code to librarian's request.
+- One sign-in waits per person and API across replicas, and its first outcome stands: a
+  replica whose copy is a moment old cannot put back a sign-in that was declined or has run
+  out, and a link that ran out is replaced, never revived.
 - Per-person auth is only honoured on verified entries, so the token and authorization URLs
   (where the client secret and codes go) were approved by a person. With `principals.mode`
   other than `off`, the person must be verified by the identity provider.

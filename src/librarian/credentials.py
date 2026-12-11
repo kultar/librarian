@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from librarian import telemetry
 from librarian.audit import AuditEvent, AuditSink
 from librarian.calls import Caller
+from librarian.places import take_place
 from librarian.registry.models import (
     KEYLESS,
     ApiEntry,
@@ -227,6 +228,20 @@ class RequestStore(Protocol):
     async def get_request(self, request_id: str) -> CredentialRequest | None: ...
     async def pending_for(self, api: str, purpose: str = "read") -> CredentialRequest | None: ...
     async def list_requests(self, state: RequestState | None = None) -> list[CredentialRequest]: ...
+    async def create_doc_if_absent(self, kind: str, doc_id: str, state: str, data: str) -> bool: ...
+    async def get_doc(self, kind: str, doc_id: str) -> str | None: ...
+    async def transition_doc(
+        self, kind: str, doc_id: str, from_state: str, to_state: str, data: str
+    ) -> bool: ...
+
+
+# Which request waits for an API's credential (its key for reading, or the one for
+# writing): across replicas there is one (document kind; see `places`).
+WAITING = "credential-open"
+
+
+def _place(api_id: str, purpose: str) -> str:
+    return hashlib.sha256(f"{api_id}\n{purpose}".encode()).hexdigest()[:40]
 
 
 POLL_SECONDS = 2.0
@@ -325,23 +340,56 @@ class CredentialBroker:
     def all(self) -> list[CredentialRequest]:
         return sorted(self._requests.values(), key=lambda r: r.created_at, reverse=True)
 
+    async def _waiting(self, api_id: str, purpose: str) -> CredentialRequest | None:
+        """The request for this API's credential that still waits, wherever it was asked
+        for. As this replica has it, a request may have ended through another one a
+        moment ago; and one whose time is over is ended here."""
+        known = self.pending_for(api_id, purpose)
+        if known is not None:
+            known = await self.load(known.id)
+        if (known is None or known.state is not RequestState.PENDING) and self.store is not None:
+            found = await self.store.pending_for(api_id, purpose)
+            known = await self.load(found.id) if found is not None else None
+        if known is None or known.state is not RequestState.PENDING:
+            return None
+        await self._expire_if_due(known)
+        return known if known.state is RequestState.PENDING else None
+
+    async def _taken(self, mine: CredentialRequest) -> CredentialRequest | None:
+        """Across replicas one request waits for an API's credential (`places`). Take
+        that place for this request (None), or return the one that has it: two replicas
+        asked at the same moment (an agent's first two calls to an API, sent side by
+        side) open one request between them, and the approvers get one card."""
+        if self.store is None:
+            return None
+        return await take_place(
+            self.store,
+            WAITING,
+            _place(mine.api, mine.purpose),
+            mine.id,
+            load=self.load,
+            waits=lambda found: (
+                found.state is RequestState.PENDING and datetime.now(UTC) < found.expires_at
+            ),
+        )
+
+    async def _joined(self, request: CredentialRequest) -> None:
+        """Keep what joining changed (who else asked), unless the request ended meanwhile:
+        then it stays as the database has it. This replica's copy must not put it back."""
+        if self.store is not None and not await self.store.update_request_if_pending(request):
+            await self.load(request.id)
+
     async def open(self, entry: ApiEntry, caller: Caller, reason: str) -> CredentialRequest:
-        """Open (or join) the pending request for this API."""
+        """Open the request for this API's credential, or join the one that waits: there
+        is one for the whole deployment, whichever replica is asked."""
         if isinstance(entry.auth, NoAuth) or entry.secret_ref is None:
             raise ValueError(f"API {entry.id!r} does not use a credential")
         who = caller.agent + (f" (for {caller.principal})" if caller.principal else "")
         async with self._lock:
-            existing = self.pending_for(entry.id)
-            if existing is None and self.store is not None:
-                stored = await self.store.pending_for(entry.id)
-                existing = self._remember(stored) if stored is not None else None
-            if existing is not None:
-                existing.waiting += 1
-                if who not in existing.requested_by:
-                    existing.requested_by.append(who)
-                request, is_new = existing, False
-            else:
-                request = CredentialRequest(
+            request = await self._waiting(entry.id, "read")
+            is_new = False
+            if request is None:
+                mine = CredentialRequest(
                     api=entry.id,
                     api_name=entry.name,
                     host=entry.host,
@@ -353,14 +401,21 @@ class CredentialBroker:
                     instructions=entry.credential.instructions,
                     requested_by=[who],
                     writes_possible=entry.has_writable_operations,
-                    waiting=1,
                     expires_at=datetime.now(UTC) + self.expire_after,
                     channel=entry.owners.channel or self.default_channel,
                     approver_group=entry.owners.approver_group or self.default_approver_group,
                 )
+                request = await self._taken(mine)
+                if request is None:
+                    request, is_new = mine, True
+            request.waiting += 1
+            if is_new:
                 self._remember(request)
-                is_new = True
-            await self._persist(request)
+                await self._persist(request)
+            else:
+                if who not in request.requested_by:
+                    request.requested_by.append(who)
+                await self._joined(request)
         if is_new:
             telemetry.credential_requests.add(1, {"librarian.api": entry.id, "state": "pending"})
             await self.audit.record(
@@ -395,14 +450,11 @@ class CredentialBroker:
         if isinstance(auth, KEYLESS):
             raise ValueError("a write credential request needs a shared-key authentication")
         async with self._lock:
-            existing = self.pending_for(entry.id, "write")
-            if existing is None and self.store is not None:
-                stored = await self.store.pending_for(entry.id, "write")
-                existing = self._remember(stored) if stored is not None else None
+            existing = await self._waiting(entry.id, "write")
             if existing is not None:
                 if by not in existing.requested_by:
                     existing.requested_by.append(by)
-                await self._persist(existing)
+                await self._joined(existing)
                 await self.notifier.updated(existing)
                 return existing
             request = CredentialRequest(
@@ -421,6 +473,13 @@ class CredentialBroker:
                 channel=entry.owners.channel or self.default_channel,
                 approver_group=entry.owners.approver_group or self.default_approver_group,
             )
+            existing = await self._taken(request)
+            if existing is not None:  # another replica asked at the same moment
+                if by not in existing.requested_by:
+                    existing.requested_by.append(by)
+                await self._joined(existing)
+                await self.notifier.updated(existing)
+                return existing
             self._remember(request)
             await self._persist(request)
         telemetry.credential_requests.add(1, {"librarian.api": entry.id, "state": "pending"})

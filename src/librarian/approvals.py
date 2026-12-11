@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, model_validator
 from librarian import telemetry
 from librarian.audit import AuditEvent, AuditSink
 from librarian.calls import ArgValue, Caller, WriteRequest
+from librarian.places import take_place
 from librarian.plans import PlannedStep, PlanRequest, Ref
 from librarian.registry.models import ApiEntry, Operation
 
@@ -788,33 +789,20 @@ class ApprovalBroker:
         return approval
 
     async def _waiting_elsewhere(self, approval: WriteApproval) -> WriteApproval | None:
-        """Across replicas one approval waits for a request. Take that place for this
-        approval (None), or return the one that has it.
-
-        The place is a document named by the request's fingerprint; only one replica can
-        create it, and only one can take it over from an approval that no longer waits.
-        Two replicas asked for the same write at the same moment therefore open one
-        approval between them, as one replica asked twice does."""
+        """Across replicas one approval waits for a request (`places`). Take that place
+        for this approval (None), or return the one that has it: two replicas asked for
+        the same write at the same moment open one approval between them, as one replica
+        asked twice does. The place is named by the request's fingerprint."""
         if self.store is None:
             return None
-        mine = approval.id[:16]
-        if await self.store.create_doc_if_absent(WAITING, approval.fingerprint, mine, approval.id):
-            return None
-        for _ in range(4):
-            holder_id = await self.store.get_doc(WAITING, approval.fingerprint) or ""
-            holder: WriteApproval | None = None
-            for _ in range(10):
-                holder = await self.load(holder_id)
-                if holder is not None:
-                    break
-                await asyncio.sleep(0.05)  # its replica has the place and is saving it
-            if holder is not None and holder.state is ApprovalState.PENDING:
-                return holder
-            if await self.store.transition_doc(
-                WAITING, approval.fingerprint, holder_id[:16], mine, approval.id
-            ):
-                return None
-        return None  # the place changed hands four times while we looked: ask anyway
+        return await take_place(
+            self.store,
+            WAITING,
+            approval.fingerprint,
+            approval.id,
+            load=self.load,
+            waits=lambda found: found.state is ApprovalState.PENDING,
+        )
 
     async def open_plan(
         self,

@@ -2321,9 +2321,10 @@ on.</p>
 # -- the sign-in pages: a person connects their own account to an API -------------------
 
 
-def _consent_body(request: ConsentRequest, token: str, go: str) -> str:
+def _consent_body(request: ConsentRequest, token: str, go: str, asked: int) -> str:
     """`go` is the provider's authorization URL: a plain link, because the pages' CSP
-    (form-action 'self') would block a form submission that redirects there."""
+    (form-action 'self') would block a form submission that redirects there. `asked`:
+    how many requests have asked for this sign-in, through whichever replica."""
     scopes = "".join(f"<li><code>{e(s)}</code></li>" for s in request.scopes) or "<li>none</li>"
     return f"""<h1>Sign in to {e(request.api_name)}</h1>
 <p class=lede>Your agent <b>{e(request.agent)}</b> needs {e(request.api_name)} as
@@ -2331,7 +2332,7 @@ def _consent_body(request: ConsentRequest, token: str, go: str) -> str:
 your agents make for you carries your own access, and only what you can see is shared. Agents
 never see your token.</p>
 <div class=card><dl><dt>Site</dt><dd>{e(request.host)}</dd><dt>Access asked</dt>
-<dd><ul>{scopes}</ul></dd><dt>Waiting</dt><dd>{request.waiting} request(s)</dd></dl>
+<dd><ul>{scopes}</ul></dd><dt>Asked for by</dt><dd>{_n(asked, "request")}</dd></dl>
 <p><a class=btn href='{e(go)}'>Sign in to {e(request.api_name)}</a></p>
 <p class=muted>You will be sent to {e(request.host)}'s own sign-in page and back here.</p></div>
 <div class=zone><h2>Not now</h2><p class=muted>Your agent is told you did not sign in.</p>
@@ -2383,7 +2384,7 @@ def consent_routes(librarian: Librarian) -> list[Route]:
         go = provider_url(consent)
         if go is None:
             return notice("bad", "Not available", "This API no longer uses sign-in.", 404)
-        body = _consent_body(consent, token, go)
+        body = _consent_body(consent, token, go, await librarian.consents.asked(consent))
         return page(f"Sign in to {consent.api_name}", body, kind="sign-in")
 
     async def submit(request: Request) -> Response:

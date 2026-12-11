@@ -315,6 +315,25 @@ from. Save tokens from a real terminal, or write the file with your password man
 
 ## Sign-in and approvals
 
+**A person got two messages asking them to sign in to the same API, or their agent kept
+waiting after they had signed in.**
+Before 0.25.1 each replica knew only the sign-ins asked for through itself. An agent's calls
+reach different replicas, so the person got one message per replica, and signing in with one
+link did not release what waited on the other until that link was used too or the wait ran
+out (15 minutes). A replica that restarted asked again as well. Upgrade: one sign-in waits per
+person and API, and signing in releases every request that waited for it.
+
+**An agent keeps getting `consent_pending`, but the person has no link that works.**
+A sign-in link is good for 30 minutes. Before 0.25.1 a link nobody used was not replaced: a
+request over MCP joined the old sign-in, no new message went out, and the old link said it
+was no longer valid, until librarian restarted. Upgrade: the next request after the half hour
+sends the person a new link.
+
+**The approvers got two cards for the key of one API.**
+Before 0.25.1 two replicas asked for the same key at the same moment each opened a request
+(an agent's first two calls to an API, sent side by side). Adding the key on one card left
+the task behind the other waiting. Upgrade; until then, answer both cards.
+
 **The browser tab shows the identity provider's icon instead of librarian's.**
 Fixed in 0.13.1: the pages now serve their own icon. Before that, the sign-in redirect made the
 browser cache the provider's icon for librarian's address; reload the page after upgrading.

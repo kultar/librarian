@@ -525,7 +525,10 @@ one-time link, by Slack direct message when Slack knows their address: they sign
 provider in their browser and librarian stores their tokens under `<api>/users/<hash>`. From
 then on every request their agents make for them carries their own token, so the API enforces
 their access and librarian's policy applies on top. Tokens are refreshed by librarian; a
-rejected or expired sign-in simply asks the person again. Agents never see the tokens, and a
+rejected or expired sign-in simply asks the person again. One sign-in waits per person and
+API, whichever replica is asked and however many requests need it: one message, and once
+the person has signed in, every request that waited carries on. A link is good for half an
+hour; if nobody used it, the next request sends a new one. Agents never see the tokens, and a
 request for person B can never go out with person A's token (recipes and credentials are kept
 per person). The console lists who is signed in to what and can disconnect them.
 

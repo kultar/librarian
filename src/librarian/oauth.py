@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from librarian.audit import AuditEvent, AuditSink
 from librarian.calls import Caller
+from librarian.places import take_place
 from librarian.registry.models import ApiEntry, OAuth2UserAuth
 from librarian.secrets import SecretStore
 
@@ -105,8 +106,35 @@ class ConsentNotifier(Protocol):
 
 class DocStore(Protocol):
     async def save_doc(self, kind: str, doc_id: str, state: str, data: str) -> None: ...
+    async def create_doc_if_absent(self, kind: str, doc_id: str, state: str, data: str) -> bool: ...
+    async def transition_doc(
+        self, kind: str, doc_id: str, from_state: str, to_state: str, data: str
+    ) -> bool: ...
     async def get_doc(self, kind: str, doc_id: str) -> str | None: ...
     async def list_docs(self, kind: str, state: str | None = None) -> list[str]: ...
+    async def count_hit(self, key: str, window: int) -> int: ...
+    async def hits(self, keys: list[str]) -> dict[str, tuple[int, int]]: ...
+
+
+# Which sign-in waits for a person and an API: across replicas there is one (document
+# kind; the state is the first 16 characters of that request's id).
+WAITING = "consent-open"
+
+
+def _place(api_id: str, principal: str) -> str:
+    """The name of the place that a person's waiting sign-in to an API holds (no email
+    in names)."""
+    return hashlib.sha256(f"{api_id}\n{principal.strip().lower()}".encode()).hexdigest()[:40]
+
+
+def _live(request: ConsentRequest) -> bool:
+    """Waiting, and its link still works."""
+    return request.state is ConsentState.PENDING and datetime.now(UTC) < request.expires_at
+
+
+def _asked_key(request: ConsentRequest) -> str:
+    """Where the database counts the requests that asked for a sign-in."""
+    return f"consent:{request.id}"
 
 
 # -- the provider ----------------------------------------------------------------
@@ -293,10 +321,15 @@ class ConsentBroker:
         return None
 
     def pending(self) -> list[ConsentRequest]:
-        return sorted(
-            (r for r in self._requests.values() if r.state is ConsentState.PENDING),
-            key=lambda r: r.created_at,
-        )
+        """The sign-ins a person can still act on: waiting, and their link still works."""
+        return sorted((r for r in self._requests.values() if _live(r)), key=lambda r: r.created_at)
+
+    async def asked(self, request: ConsentRequest) -> int:
+        """How many requests have asked for this sign-in, through whichever replica."""
+        if self.store is None:
+            return request.waiting
+        found = await self.store.hits([_asked_key(request)])
+        return found.get(_asked_key(request), (0, request.waiting))[1]
 
     # -- links -------------------------------------------------------------------
 
@@ -319,31 +352,38 @@ class ConsentBroker:
     # -- lifecycle ---------------------------------------------------------------
 
     async def open(self, entry: ApiEntry, caller: Caller, reason: str) -> ConsentRequest:
-        """Open (or join) the pending sign-in of this person to this API."""
+        """Open the sign-in of this person to this API, or join the one that waits: there
+        is one for the whole deployment, whichever replica is asked, and the person gets
+        one message. One whose link has run out does not count: the person is asked again."""
         if caller.principal is None:
             raise ValueError("a consent request needs a principal")
         auth = entry.auth if isinstance(entry.auth, OAuth2UserAuth) else entry.write_auth
         scopes = list(auth.scopes) if isinstance(auth, OAuth2UserAuth) else []
         async with self._lock:
-            existing = self.pending_for(entry.id, caller.principal)
-            if existing is not None:
-                existing.waiting += 1
-                request, is_new = existing, False
-            else:
-                request = ConsentRequest(
+            request = await self._waiting(entry.id, caller.principal)
+            is_new = request is None
+            if request is None:
+                mine = ConsentRequest(
                     api=entry.id,
                     api_name=entry.name,
                     host=entry.host,
                     principal=caller.principal,
                     agent=caller.agent,
                     scopes=scopes,
-                    waiting=1,
                     expires_at=datetime.now(UTC) + CONSENT_LIFETIME,
                 )
-                self._requests[request.id] = request
-                self._events.setdefault(request.id, asyncio.Event())
-                is_new = True
-            await self._save(request)
+                request = await self._taken(mine)
+                is_new = request is mine
+                if is_new:
+                    self._requests[mine.id] = mine
+                    self._events.setdefault(mine.id, asyncio.Event())
+                    await self._save(mine)
+            # Joining writes nothing onto the request itself: this replica's copy may be
+            # a moment old, and saving it could put back one that was just finished.
+            if self.store is not None:
+                request.waiting = await self.store.count_hit(_asked_key(request), 0)
+            else:
+                request.waiting += 1
         if is_new:
             await self.audit.record(
                 AuditEvent(
@@ -357,32 +397,78 @@ class ConsentBroker:
             await self.notifier.consent_opened(request, self.link(request))
         return request
 
+    async def _waiting(self, api: str, principal: str) -> ConsentRequest | None:
+        """The sign-in of this person to this API that waits and can still be used,
+        wherever it was asked for: through this replica, through another, or by one of an
+        older version. One whose time is over is ended here, without another message:
+        the person is about to be asked again."""
+        known = self.pending_for(api, principal)
+        if known is not None:
+            # As far as this replica knows. It may have been finished through another one.
+            known = await self.load(known.id)
+        candidates = [known] if known is not None else []
+        if (known is None or not _live(known)) and self.store is not None:
+            for data in await self.store.list_docs("consent", ConsentState.PENDING.value):
+                found = ConsentRequest.model_validate_json(data)
+                if found.api == api and found.principal.lower() == principal.lower():
+                    candidates.append(await self.load(found.id) or found)
+        for found in candidates:
+            if _live(found):
+                return found
+            if found.state is ConsentState.PENDING:
+                await self._close(found, ConsentState.EXPIRED, "nobody signed in", tell=False)
+        return None
+
+    async def _taken(self, mine: ConsentRequest) -> ConsentRequest:
+        """Across replicas one sign-in waits for a person and an API (`places`). Take
+        that place for this request (it is returned), or return the one that has it: two
+        replicas asked at the same moment (an agent's two calls, sent side by side) open
+        one sign-in between them."""
+        if self.store is None:
+            return mine
+        place = _place(mine.api, mine.principal)
+        holder = await take_place(self.store, WAITING, place, mine.id, load=self.load, waits=_live)
+        return holder or mine
+
     async def wait(self, request_id: str, max_wait: float | None = None) -> ConsentRequest:
         request = self._requests[request_id]
         event = self._events[request_id]
         remaining = (request.expires_at - datetime.now(UTC)).total_seconds()
         limit = remaining if max_wait is None else min(max_wait, remaining)
         deadline = asyncio.get_running_loop().time() + max(limit, 0)
-        try:
-            while request.state is ConsentState.PENDING:
-                left = deadline - asyncio.get_running_loop().time()
-                if left <= 0:
-                    if datetime.now(UTC) >= request.expires_at:
-                        await self._close(request, ConsentState.EXPIRED, "nobody signed in")
-                    break
-                try:
-                    await asyncio.wait_for(event.wait(), timeout=min(left, POLL_SECONDS))
-                except TimeoutError:
-                    await self.load(request_id)  # another replica may have finished it
-        finally:
-            if request.waiting > 0:
-                request.waiting -= 1
+        while request.state is ConsentState.PENDING:
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                if datetime.now(UTC) >= request.expires_at:
+                    await self._close(request, ConsentState.EXPIRED, "nobody signed in")
+                break
+            try:
+                await asyncio.wait_for(event.wait(), timeout=min(left, POLL_SECONDS))
+            except TimeoutError:
+                await self.load(request_id)  # another replica may have finished it
         return request
 
-    async def _close(self, request: ConsentRequest, state: ConsentState, note: str) -> None:
+    async def _close(
+        self, request: ConsentRequest, state: ConsentState, note: str, *, tell: bool = True
+    ) -> bool:
+        """End a sign-in that still waits. False: it was ended already, through another
+        replica a moment ago. Then the first outcome stands, and it is the one that was
+        announced: this replica's copy may be a moment old, and must not replace it."""
+        if self.store is not None:
+            ended = request.model_copy(update={"state": state, "note": note}).model_dump_json()
+            written = await self.store.transition_doc(
+                "consent", request.id, ConsentState.PENDING.value, state.value, ended
+            )
+            if not written and await self.store.get_doc("consent", request.id) is not None:
+                await self.load(request.id)
+                self._events.setdefault(request.id, asyncio.Event()).set()
+                return False
+            if not written:  # it was never kept: nobody else can have ended it
+                await self.store.save_doc("consent", request.id, state.value, ended)
+        elif request.state is not ConsentState.PENDING:
+            return False
         request.state = state
         request.note = note
-        await self._save(request)
         self._events.setdefault(request.id, asyncio.Event()).set()
         await self.audit.record(
             AuditEvent(
@@ -392,7 +478,26 @@ class ConsentBroker:
                 detail=f"{state}: {note}",
             )
         )
-        await self.notifier.consent_closed(request)
+        if tell:
+            await self.notifier.consent_closed(request)
+        return True
+
+    async def _end_the_others(self, done: ConsentRequest) -> None:
+        """A person who has signed in has signed in for every request that waited for it.
+        There is one such request, except while an older version runs beside this one, or
+        left from before it: those end here too, so that nothing waits on a second link."""
+        if self.store is None:
+            others = [r for r in self._requests.values() if r.state is ConsentState.PENDING]
+        else:
+            stored = await self.store.list_docs("consent", ConsentState.PENDING.value)
+            others = [ConsentRequest.model_validate_json(data) for data in stored]
+        for other in others:
+            same = other.api == done.api and other.principal.lower() == done.principal.lower()
+            if same and other.id != done.id:
+                mine = self._requests.setdefault(other.id, other)
+                await self._close(
+                    mine, ConsentState.CONNECTED, "signed in with another link", tell=False
+                )
 
     async def complete(self, request: ConsentRequest, entry: ApiEntry, code: str) -> None:
         """The provider sent the person back with a code: trade it for tokens, store them."""
@@ -411,6 +516,7 @@ class ConsentBroker:
         await self.secrets.put(principal_key(entry.id, request.principal), tokens.model_dump_json())
         await self._record_connection(entry.id, request.principal, tokens.scopes)
         await self._close(request, ConsentState.CONNECTED, "signed in")
+        await self._end_the_others(request)
 
     async def deny(self, request: ConsentRequest, note: str = "the person declined") -> None:
         await self._close(request, ConsentState.DENIED, note)
