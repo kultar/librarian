@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.25)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.26)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.25.1
+docker pull ghcr.io/kultar/librarian:0.26.0
 ```
 
 ### What happens on a request
@@ -1505,6 +1505,13 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   are asked at the same moment; signing in releases every request that waited for it; a
   replica that restarts finds the sign-in that waits; and a sign-in link that ran out is
   replaced, where a request over MCP used to join it and the person got no new link
+- **v0.26**: what a write replaces. An approval page shows a write as it will be sent, and
+  could not show what it replaces: a file's new text looks the same whether the file had
+  one line or two thousand. A write can now say how to read what is there (`compare`: a
+  read operation of the same API and how its answer is matched with the write's body; set
+  in the registry or on the console), and the page shows each thing's size now beside its
+  size after. The read is made when an approver opens the page, only ever as a read, and
+  the agent is not shown the answer
 
 ### Next
 

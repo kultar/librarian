@@ -42,7 +42,7 @@
     <h1>One librarian for every API your agents&nbsp;use.</h1>
     <p class="lede">Agents ask librarian for data instead of carrying their own API keys. It learns an API the first time one is needed, asks a person for the key once, serves reads within policy, and holds every write for a person's approval unless an approver decided in advance.</p>
     <div class="install"><pre><code>pip install librarian-a2a
-docker pull ghcr.io/kultar/librarian:0.25.1</code></pre></div>
+docker pull ghcr.io/kultar/librarian:0.26.0</code></pre></div>
     <div class="actions">
       <a class="btn" href="https://github.com/kultar/librarian/blob/main/docs/getting-started.md">Try it in ten minutes</a>
       <a class="btn quiet" href="https://github.com/kultar/librarian/blob/main/docs/deploy.md">Deploy it for a team</a>
@@ -212,7 +212,7 @@ docker compose up -d
         <h3>For your team</h3>
         <p>A Helm chart with oauth2-proxy sign-in, Postgres for the registry and every decision, AWS Secrets Manager for keys, and a GitHub repository that receives a commit for each approved decision. Two or more replicas, no volumes, nothing exposed to the internet.</p>
 <pre><code>helm install librarian oci://ghcr.io/kultar/charts/librarian \
-  --version 0.25.1 -n librarian -f values.yaml
+  --version 0.26.0 -n librarian -f values.yaml
 helm test librarian -n librarian</code></pre>
         <a href="https://github.com/kultar/librarian/blob/main/docs/deploy.md">Deploying for a team</a>
       </div>
@@ -315,6 +315,7 @@ substrate:
         <li>An answer in the form an agent can use: a file from GitHub as text instead of base64 inside JSON, a pull request as a diff, and an image never handed over as unreadable text</li>
         <li>Replicas that agree about writes without a person asked: a grant made or revoked through one holds on all at once, its caps and the day's cap of automatic approval are one count, and a write waits once whichever replica is asked</li>
         <li>An agent approved for the long term: a grant for the writes of a whole flow, given ahead of time from the console or when approving a plan, and plans made without asking where a grant covers each of their writes. A grant made from a plan is for that plan's branch unless the approver says otherwise</li>
+        <li>What a write replaces: where an API's entry says how to read what is there now, the approval page shows each file's size now beside its size after</li>
       </ul></div>
       <div><h3>Next</h3><ul>
         <li>Console actions that answer at once everywhere, with model guidance and Slack updates finishing in the background as the record already does</li>
