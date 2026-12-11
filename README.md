@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.25.0
+docker pull ghcr.io/kultar/librarian:0.25.1
 ```
 
 ### What happens on a request
@@ -1483,6 +1483,11 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   pull request unless the approver unticks them. No grant covers a DELETE any more, one from
   the config file included. And the outcome of a write the API refused quotes the API, in
   the channel, for the agent and in the console's Activity
+- **v0.25.1**: what waits on a person waits once, whichever replica is asked. A person is
+  asked to sign in once per API and a key is asked for once per API, also when two replicas
+  are asked at the same moment; signing in releases every request that waited for it; a
+  replica that restarts finds the sign-in that waits; and a sign-in link that ran out is
+  replaced, where a request over MCP used to join it and the person got no new link
 
 ### Next
 
