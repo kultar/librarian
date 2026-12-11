@@ -231,7 +231,11 @@ def proposed_update(current: ApiEntry, fresh: ApiEntry, changes: list[Change]) -
             )
             continue
         same_request = new.method == old.method
-        keep: dict[str, object] = {"id": old.id, "pagination": old.pagination}
+        keep: dict[str, object] = {
+            "id": old.id,
+            "pagination": old.pagination,
+            "compare": old.compare,  # a person's, like the rest: how approvers see this write
+        }
         if same_request:
             keep |= {
                 "access": old.access,

@@ -14,10 +14,11 @@ import hmac
 import html
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 
 import yaml
+from pydantic import ValidationError
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route
@@ -40,6 +41,7 @@ from librarian.registry.models import (
     AuthSpec,
     AwsSigV4Auth,
     Body,
+    Comparison,
     EntryStatus,
     GitHubAppTokenAuth,
     OAuth2ClientAuth,
@@ -321,6 +323,7 @@ EVENT_LABELS = {
     "write_auto_capped": "Automatic writes capped",
     "proposal_merge_failed": "Merge refused",
     "operation_access_set": "Operation decided",
+    "compare_set": "Comparison set",
     "auth_set": "Authentication set",
     "person_disconnected": "Signed out",
     "signins_checked": "Sign-ins checked",
@@ -972,6 +975,85 @@ def _body_line(body: Body) -> str:
     return f"Body: {', '.join(told['body'])}{more}{how}"
 
 
+def _compare_link(entry: ApiEntry, op: Operation) -> str:
+    """Under a write: what approvers are shown beside it, and where to change that."""
+    said = (
+        f"approvers also see what is there now (<code>{e(op.compare.read)}</code>)"
+        if op.compare is not None
+        else "what approvers see"
+    )
+    return f"<br><a class=muted href='/apis/{e(entry.id)}/compare/{e(op.id)}'>{said}</a>"
+
+
+COMPARE_EXAMPLE = """read: git_get-tree
+args: {owner: "{owner}", repo: "{repo}", tree_sha: "{body.base_tree}", recursive: "1"}
+items: tree
+now: tree
+key: path
+size: content
+size_now: size"""
+
+
+def _compare_from(text: str) -> Comparison:
+    """The declaration a person typed, as YAML. ValueError says what is wrong with it."""
+    try:
+        data: Any = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"this is not YAML: {str(exc)[:200]}") from None
+    if isinstance(data, dict) and set(cast(dict[str, Any], data)) == {"compare"}:
+        data = cast(dict[str, Any], data)["compare"]
+    if not isinstance(data, dict):
+        raise ValueError("write the fields one to a line, as in the example")
+    try:
+        return Comparison.model_validate(data)
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        where = ".".join(str(part) for part in first["loc"])
+        raise ValueError(f"{where}: {first['msg']}" if where else first["msg"]) from None
+
+
+def _compare_page(
+    entry: ApiEntry, op: Operation, token: str, typed: str | None = None, error: str | None = None
+) -> str:
+    """The form that says how to read what a write replaces."""
+    current = (
+        yaml.safe_dump(op.compare.model_dump(mode="json"), sort_keys=False).strip()
+        if op.compare is not None
+        else ""
+    )
+    err = f"<p class=err>{e(error)}</p>" if error else ""
+    remove = (
+        f"""<div class=zone><h2>Stop comparing</h2><p class=muted>Approvers see the request
+only, as for any other write.</p><form method=post><input type=hidden name=t value='{e(token)}'>
+<input type=hidden name=action value=remove><button class=deny>Remove</button></form></div>"""
+        if op.compare is not None
+        else ""
+    )
+    return f"""<p class=crumbs><a href='/apis'>APIs</a> /
+<a href='/apis/{e(entry.id)}'>{e(entry.name)}</a> / {e(op.id)}</p>
+<div class=pagehead><h1>What approvers see for {e(op.id)}</h1></div>
+<p class=lede>{e(op.method)} <code>{e(op.path)}</code>. An approval page shows the request as
+it will be sent. It cannot show what the request replaces: a file's new text looks the same
+whether the file had one line or two thousand. Say here how to read what is there now, and
+the page shows it beside what the write puts there: for each thing, its size now and its
+size after.</p>{err}
+<form method=post><input type=hidden name=t value='{e(token)}'>
+<div class=card><h2>Compare with a read</h2>
+<p class=muted><code>read</code> is a read operation of {e(entry.name)}; it is only ever sent
+as a read, with the API's read credential, when an approver opens the page. In
+<code>args</code>, <code>"{{name}}"</code> is an argument of the write and
+<code>"{{body.a.b}}"</code> a field of its body. <code>items</code> and <code>now</code> are
+the lists in the write's body and in the read's answer, <code>key</code> the field that
+names a thing in both; leave the three out to compare one thing with one.
+<code>size</code> is the text the write carries (add <code>encoding: base64</code> where it
+is sent that way), <code>size_now</code> its size now, as a number of bytes or a text.</p>
+<textarea name=compare rows=9 spellcheck=false aria-label='How to compare'
+placeholder='{e(COMPARE_EXAMPLE)}'>{e(typed if typed is not None else current)}</textarea>
+<p class=muted>The example in grey is GitHub's <code>git_create-tree</code> against the tree it
+builds on.</p>
+<button>Save</button></div></form>{remove}"""
+
+
 def _op_table(
     librarian: Librarian, entry: ApiEntry, ops: list[Operation], token: str, origins: bool
 ) -> str:
@@ -980,6 +1062,7 @@ def _op_table(
         f"<td><code>{e(op.id)}</code>"
         + (f"<br><span class=muted>{e(op.summary[:120])}</span>" if op.summary else "")
         + (f"<br><span class=muted>{e(_body_line(op.body))}</span>" if op.body else "")
+        + (_compare_link(entry, op) if op.access is Access.WRITE else "")
         + f"</td><td><code>{e(op.path)}</code></td><td>{_access(op)}</td>"
         + (f"<td>{e(op.origin.value)}</td>" if origins else "")
         + f"<td>{_op_flags(librarian, entry, op, token)}</td></tr>"
@@ -1498,6 +1581,41 @@ def console_routes(librarian: Librarian) -> list[Route]:
             "<a href='/grants'>Grants</a>.",
         )
 
+    async def compare(request: Request) -> Response:
+        """The form that says how to read what a write replaces, and what it does."""
+        identity, denied = await guard(request)
+        if denied is not None or identity is None:
+            return denied or notice("bad", "Error", "Something went wrong.", 400)
+        await librarian.registry.refresh_stored()
+        entry = librarian.registry.get(request.path_params["api_id"])
+        op = entry.operation(request.path_params["op_id"]) if entry is not None else None
+        if entry is None or op is None or op.access is not Access.WRITE:
+            return notice("bad", "Not found", "There is no such write.", 404)
+        token = token_for(identity)
+        title = f"What approvers see: {op.id}"
+        if request.method == "GET":
+            return page(title, _compare_page(entry, op, token), kind="console", active="apis")
+        form: Any = await request.form()
+        typed = str(form.get("compare", ""))
+        removing = str(form.get("action", "")) == "remove"
+        try:
+            wanted = None if removing else _compare_from(typed)
+            _, applied = await librarian.set_compare(entry.id, op.id, wanted, identity)
+        except (LibrarianError, RegistryError, ValueError) as exc:
+            body = _compare_page(entry, op, token, typed, str(exc))
+            return page(title, body, status=400, kind="console", active="apis")
+        done = (
+            f"Approvals of {e(op.id)} show the request only."
+            if wanted is None
+            else f"Approvals of {e(op.id)} now show what is there beside what the write puts "
+            f"there, read with <code>{e(wanted.read)}</code>."
+        )
+        return notice(
+            "ok",
+            "Removed" if wanted is None else "Saved",
+            f"{done} {_applied_text(applied)} <a href='/apis/{e(entry.id)}'>The API</a>.",
+        )
+
     async def people(request: Request) -> Response:
         identity, denied = await guard(request)
         if denied is not None or identity is None:
@@ -1891,6 +2009,7 @@ def console_routes(librarian: Librarian) -> list[Route]:
         Route("/waiting", waiting, methods=["GET"]),
         Route("/grants", grants, methods=["GET"]),
         Route("/grants/new", grant_ahead, methods=["GET", "POST"]),
+        Route("/apis/{api_id}/compare/{op_id}", compare, methods=["GET", "POST"]),
         Route("/people", people, methods=["GET"]),
         Route("/me", me, methods=["GET"]),
         Route("/activity", activity, methods=["GET"]),

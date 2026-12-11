@@ -58,6 +58,7 @@ from librarian.capabilities import (
     shortened,
     size,
 )
+from librarian.compare import Compared, read_args, rows
 from librarian.config import Settings
 from librarian.credentials import CredentialBroker, CredentialRequest, Notifier, RequestState
 from librarian.docs import (
@@ -112,6 +113,7 @@ from librarian.registry.models import (
     AuthSpec,
     AwsSigV4Auth,
     BearerAuth,
+    Comparison,
     CredentialGuidance,
     EntryStatus,
     NoAuth,
@@ -136,6 +138,12 @@ from librarian.state import StateStore, make_engine
 log = logging.getLogger(__name__)
 
 SYSTEM_CALLER = Caller(agent="librarian", authenticated=True)
+
+# What an approval page compares (`Operation.compare`): how many of an approval's writes,
+# how long a read may take, and how long its answer is kept for the next look at the page.
+MAX_COMPARED = 5
+COMPARE_SECONDS = 8.0
+COMPARED_KEPT_SECONDS = 60.0
 
 # How often someone waiting for a write that has been decided looks whether it was made.
 SETTLE_POLL_SECONDS = 0.25
@@ -441,6 +449,8 @@ class Librarian:
         self.search_model: Model | str | None = learning_model
         self.executor.on_unexpected_auth = self._settle_auth_after_401
         self._auth_notified: set[str] = set()
+        # What approval pages compared a moment ago: (approval, step) -> (when, what).
+        self._compared: dict[tuple[str, str], tuple[float, Compared]] = {}
         slack = settings.notifier.slack if settings.notifier.type == "slack" else None
         self.consents = ConsentBroker(
             self.secrets,
@@ -2729,6 +2739,134 @@ class Librarian:
         """The page where an approver puts per-write approval back with one click."""
         token = self.approvals.page_token("auto", f"{api_id}/{op_id}")
         return f"{self.settings.public_url.rstrip('/')}/auto/{api_id}/{op_id}?t={token}"
+
+    async def compared(self, approval: WriteApproval) -> dict[str, Compared]:
+        """For the approval page: what is there now beside what each write of this
+        approval puts there, where the entry says how to read that (`compare` on the
+        operation). By step id; a single write under "".
+
+        The read is made here, as a read and with the API's own read credential, when an
+        approver opens the page. The agent that asked for the write is not shown the
+        answer. It is kept for a minute, so that looking again does not read again."""
+        entry = self.registry.get(approval.api)
+        if entry is None:
+            return {}
+        if approval.steps:
+            writes = [
+                (step.id, step.operation, dict(step.given), step.shown()["body"])
+                for step in approval.steps
+            ]
+        else:
+            request = approval.request
+            writes = [("", approval.operation, dict(request.args), request.body)]
+        found: dict[str, Compared] = {}
+        now = time.monotonic()
+        for step, op_id, args, body in writes:
+            op = entry.operation(op_id)
+            if op is None or op.compare is None or len(found) >= MAX_COMPARED:
+                continue
+            kept = self._compared.get((approval.id, step))
+            if kept is None or now - kept[0] > COMPARED_KEPT_SECONDS:
+                if len(self._compared) > 500:
+                    self._compared.clear()
+                kept = (now, await self._compare(entry, op.compare, args, body))
+                self._compared[(approval.id, step)] = kept
+            found[step] = kept[1]
+        return found
+
+    async def _compare(
+        self, entry: ApiEntry, compare: Comparison, args: dict[str, Any], body: Any
+    ) -> Compared:
+        """Read what is there now and set it beside what the write carries. Whatever
+        goes wrong is said in a line: the page is shown all the same."""
+        read = entry.operation(compare.read)
+        if read is None or read.access is not Access.READ:
+            return Compared(
+                read=compare.read,
+                note=f"`{compare.read}` is not a read operation of {entry.name}",
+            )
+        wanted = read_args(compare, args, body)
+        if isinstance(wanted, str):
+            return Compared(read=read.id, note=wanted)
+        try:
+            result = await asyncio.wait_for(
+                self.executor.execute(
+                    CallRequest(api=entry.id, operation=read.id, args=wanted), SYSTEM_CALLER
+                ),
+                COMPARE_SECONDS,
+            )
+        except TimeoutError:
+            return Compared(read=read.id, note=f"{entry.name} did not answer the read in time")
+        except (LibrarianError, PolicyDenied, CredentialMissing, ValidationError) as exc:
+            return Compared(read=read.id, note=f"it could not be read: {str(exc)[:300]}")
+        if not result.ok:
+            return Compared(read=read.id, note=f"it could not be read: {why_not(result)[:300]}")
+        if result.truncated:  # half a list would say "not there" of things that are
+            return Compared(
+                read=read.id,
+                note="the answer was too large to take in (over `max_response_bytes`)",
+            )
+        return rows(compare, body, result.data)
+
+    async def set_compare(
+        self, api_id: str, op_id: str, compare: Comparison | None, by: str
+    ) -> tuple[ApiEntry, Applied]:
+        """A person said how to read what a write replaces (or took that back): the
+        approval page of that operation then shows what is there now beside what the
+        write puts there. In effect at once."""
+        entry = self.registry.get(api_id)
+        if entry is None:
+            raise LibrarianError(f"unknown API {api_id!r}")
+        op = entry.operation(op_id)
+        if op is None:
+            raise LibrarianError(f"{api_id!r} has no operation {op_id!r}")
+        if op.access is not Access.WRITE:
+            raise LibrarianError(f"{op_id} is not a write: no approver is shown it")
+        if compare is not None:
+            read = entry.operation(compare.read)
+            if read is None:
+                raise LibrarianError(f"{api_id!r} has no operation {compare.read!r}")
+            if read.access is not Access.READ:
+                raise LibrarianError(
+                    f"{compare.read} is not a read operation: opening an approval page "
+                    "only ever reads"
+                )
+            taken = {parameter.name for parameter in read.parameters}
+            unknown = [name for name in compare.args if name not in taken]
+            if unknown:
+                raise LibrarianError(f"{compare.read} takes no argument {unknown[0]!r}")
+        what = f"compared with `{compare.read}`" if compare is not None else "no longer compared"
+        note = f"\n{by} set what approvers are shown for `{op_id}`: {what}."
+
+        def change(base: ApiEntry) -> ApiEntry:
+            operations = [
+                o.model_copy(update={"compare": compare}) if o.id == op_id else o
+                for o in base.operations
+            ]
+            return base.model_copy(
+                update={"operations": operations, "notes": (base.notes + note)[:8000]}
+            )
+
+        updated, applied = await self._decide(
+            api_id,
+            change,
+            f"{op_id} is {what}",
+            f"{by} decided in the console that approvals of `{op_id}` are {what}.",
+            by,
+        )
+        self._compared.clear()
+        await self.audit.record(
+            AuditEvent(
+                event="compare_set",
+                caller="console",
+                principal=by,
+                api=api_id,
+                operation=op_id,
+                detail=compare.read if compare is not None else "removed",
+                extra={"recorded": applied.recorded},
+            )
+        )
+        return updated, applied
 
     async def set_operation_access(
         self, api_id: str, op_id: str, choice: str, by: str, cap: int | None = None

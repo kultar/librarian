@@ -190,6 +190,54 @@ the argument values the approver keeps fixed, lasting as long as they choose), o
 when an approver chose that for the operation. A DELETE is approved by a person each time. A request may carry an `idempotency_key`; a repeat with the same key returns the
 first result. Grants are adjusted, revoked or quieted on the console's Grants page.
 
+### What the approver is shown: `compare`
+
+An approval page shows the request as it will be sent. It cannot show what the request
+replaces: a file's new text looks the same whether the file had one line or two thousand. A
+write can say how to read what is there now, and the page then shows each thing's size now
+beside its size after:
+
+```yaml
+operations:
+  - id: git_create-tree            # GitHub: every file's whole text, on top of a base tree
+    method: POST
+    path: /repos/{owner}/{repo}/git/trees
+    access: write
+    writable: true
+    compare:
+      read: git_get-tree           # a read operation of the same API
+      args:                        # its arguments, taken from the write:
+        owner: "{owner}"           #   "{name}" is an argument of the write,
+        repo: "{repo}"
+        tree_sha: "{body.base_tree}"   # "{body.a.b}" a field of its body,
+        recursive: "1"             #   anything else the text itself
+      items: tree                  # in the write's body: the list of things it puts in place
+      now: tree                    # in the read's answer: the list of what is there now
+      key: path                    # the field that names a thing in both lists
+      size: content                # in a thing of the write: the text whose size counts
+      size_now: size               # in a thing of the answer: its size in bytes, or a text
+      # encoding: base64           # where the write carries the text base64-encoded
+```
+
+The approver then sees, under that write:
+
+| | Now | After this write |
+|---|---|---|
+| `src/billing.py` | 61,204 B | 15 B, 1 line |
+| `docs/NEW.md` | not there | 8 B, 2 lines |
+
+Leave `items`, `now` and `key` out to compare one thing with one (the write's body with the
+read's answer). On the console it is set on the API's page, under the write: *what approvers
+see*. It is a person's setting, kept when the entry is updated from the API's description.
+
+The read is made when an approver opens the page: as a read, with the API's read credential,
+by librarian itself (the audit log has it as a `call` by `librarian`), at most once a minute
+for a page and for at most five writes of a plan. An operation that is not a read is never
+sent, whatever the entry says. The agent that asked for the write is not shown the answer.
+Nothing is compared, and the page says why, when a value the read needs comes from an earlier
+step of a plan, when the API refuses the read or takes longer than eight seconds, or when the
+answer is larger than `max_response_bytes` (2 MB: about ten thousand files of a GitHub tree).
+
 ## Pagination
 
 Declare it on the entry (default for every operation) or per operation. Without it, `Link:

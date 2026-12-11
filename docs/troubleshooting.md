@@ -374,6 +374,15 @@ time it used the grant, wrote it back as active; a cap on uses was a cap per pod
 Then open the Grants page with *Include revoked and expired*: a grant you revoked earlier may
 be active again. Revoke it once more; it now holds on every replica.
 
+**An approval page says "Nothing could be compared".**
+The write's entry says how to read what is there now (`compare`), and the read did not give
+the page what it needs. The page says which: a value the read needs comes from an earlier
+step of the plan (it is not known before the plan runs); the API refused the read (its words
+are quoted; with a key for reading that may not see that repository, give it access); the
+API took more than eight seconds; or the answer was larger than `max_response_bytes` (2 MB by
+default: about ten thousand files of a GitHub tree; raise it for larger repositories). The
+write itself is not affected: the page shows the request as always.
+
 **A plan waits for a person although the agent has a grant.**
 A plan is made without asking only when a grant (or automatic approval) covers every one of
 its writes. Look at the Grants page: is each of the plan's operations named in a grant of

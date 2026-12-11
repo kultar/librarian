@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from starlette.requests import Request
@@ -22,9 +23,12 @@ from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
 from librarian.approvals import ApprovalBroker, ApprovalError, WriteApproval, fixable_args
+from librarian.compare import Compared
 from librarian.config import ApproverSettings
 from librarian.credentials import CredentialBroker, CredentialRequest
 from librarian.plans import PlannedStep, Ref
+
+log = logging.getLogger(__name__)
 
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -544,6 +548,40 @@ def _plan_body(body: Any) -> str:
     )
 
 
+def _bytes(size: int) -> str:
+    return f"{size:,} B"
+
+
+def _compared(found: Compared | None) -> str:
+    """What is there now beside what a write puts there, where the API's entry says how
+    to read that: a row for each thing the write carries. Sizes, so that a file about to
+    shrink from two thousand lines to one shows as that."""
+    if found is None:
+        return ""
+    e = html.escape
+    head = (
+        "<h3>What is there now</h3><p class=muted>Read with "
+        f"<code>{e(found.read)}</code> when this page was opened."
+    )
+    if not found.rows:
+        why = found.note or "this write carries nothing the entry says to compare"
+        return f"{head} Nothing could be compared: {e(why)}.</p>"
+    lines: list[str] = []
+    for row in found.rows:
+        now = _bytes(row.now) if row.now is not None else "not there"
+        after = _bytes(row.after) if row.after is not None else "not in this request"
+        if row.lines is not None:
+            after += f", {row.lines:,} line{'' if row.lines == 1 else 's'}"
+        name = f"<code>{e(row.name)}</code>" if row.name else ""
+        lines.append(f"<tr><td>{name}</td><td>{now}</td><td>{after}</td></tr>")
+    more = f" {found.more:,} more are not shown." if found.more else ""
+    note = f" Note: {e(found.note)}." if found.note else ""
+    return (
+        f"{head}{more}{note}</p><table class=compared><tr><th></th><th>Now</th>"
+        f"<th>After this write</th></tr>{''.join(lines)}</table>"
+    )
+
+
 def _for_whom(approval: WriteApproval) -> str:
     """Who a write is for, as far as librarian knows it. A name the agent's platform sent
     without proof is shown as that: it is not the person, and not the requester."""
@@ -560,9 +598,14 @@ def _for_whom(approval: WriteApproval) -> str:
 
 
 def _plan_form(
-    approval: WriteApproval, token: str, error: str | None, max_days: int | None = None
+    approval: WriteApproval,
+    token: str,
+    error: str | None,
+    max_days: int | None = None,
+    compared: dict[str, Compared] | None = None,
 ) -> str:
-    """The approval page of a plan: every write, exactly as it will be sent, in order."""
+    """The approval page of a plan: every write, exactly as it will be sent, in order.
+    `compared`: by step, what is there now beside what the step puts there."""
     e = html.escape
     count = len(approval.steps)
     rows = [
@@ -592,6 +635,7 @@ def _plan_form(
             f"(step <code>{e(step.id)}</code>)</p>"
             + (f"<table>{args}</table>" if args else "")
             + (f"<pre>{_plan_body(step.shown()['body'])}</pre>" if step.body is not None else "")
+            + _compared((compared or {}).get(step.id))
             + "</div>"
         )
     legend = ""
@@ -664,9 +708,10 @@ def _approval_form(
     error: str | None,
     max_days: int | None = None,
     as_form: AsForm | None = None,
+    compared: dict[str, Compared] | None = None,
 ) -> str:
     if approval.steps:
-        return _plan_form(approval, token, error, max_days)
+        return _plan_form(approval, token, error, max_days, compared)
     e = html.escape
     req = approval.request
     method = approval.method.upper()
@@ -724,7 +769,7 @@ always differ. You can revoke this at any time.</p>
     return f"""<h1>Approve a write to {e(approval.api_name)}</h1>
 <p class=lede><b>{e(approval.agent)}</b> wants to run <code>{e(approval.operation)}</code>
 {for_whom}. Nothing is sent until you decide.</p>{err}
-<div class=card><dl>{details}</dl>{args_html}{body_html}</div>
+<div class=card><dl>{details}</dl>{args_html}{body_html}{_compared((compared or {}).get(""))}</div>
 <div class=card><h2>Approve once</h2><p class=muted>Runs exactly this request, once.</p>
 <form method=post>{hidden}<input type=hidden name=action value=once>
 <button>Approve this write</button></form></div>
@@ -734,8 +779,16 @@ always differ. You can revoke this at any time.</p>
 <button class=deny>Deny</button></form></div>"""
 
 
+# For an approval: by step ("" for a single write), what is there now beside what the
+# write puts there. It reads from the API, so it is asked only when the page is opened.
+Compare = Callable[[WriteApproval], Awaitable[dict[str, Compared]]]
+
+
 def approval_routes(
-    approvals: ApprovalBroker, settings: ApproverSettings, as_form: AsForm | None = None
+    approvals: ApprovalBroker,
+    settings: ApproverSettings,
+    as_form: AsForm | None = None,
+    compare: Compare | None = None,
 ) -> list[Route]:
     async def authorized(
         request: Request, token: str
@@ -754,9 +807,15 @@ def approval_routes(
         approval, _, denied = await authorized(request, token)
         if denied is not None or approval is None:
             return denied or _notice("bad", "Error", "Something went wrong.", 400)
+        compared: dict[str, Compared] = {}
+        if compare is not None:
+            try:
+                compared = await compare(approval)
+            except Exception as exc:  # the page is what matters: it is shown without
+                log.error("approval %s: nothing compared (%s)", approval.id, type(exc).__name__)
         return _page(
             f"Approve a {'plan' if approval.steps else 'write'}: {approval.api_name}",
-            _approval_form(approval, token, None, approvals.max_grant_days, as_form),
+            _approval_form(approval, token, None, approvals.max_grant_days, as_form, compared),
         )
 
     async def submit(request: Request) -> Response:

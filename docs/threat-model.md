@@ -37,6 +37,12 @@ high-value target. This document lists what we defend against, how, and what is 
 - Every write needs a human approval for that exact request (bound by a fingerprint of agent,
   principal, operation, arguments and body) or a matching **grant**. Agents cannot approve
   anything; approvals come only from the approval page.
+- An approval page may read from the API to show what a write replaces (`compare` on the
+  operation, set by a person). The read goes through the path every read takes and is made
+  by librarian itself with the read credential, when an approver opens the page: an
+  operation that is not a read is never sent, whatever the entry says; the arguments come
+  from a write that already passed the agent's own rules; and the answer is shown to the
+  approver only, as sizes, never returned to the agent.
 - Grants are bounded: one agent, one API, the operations named (one, or those of a flow),
   pinned argument values (each checked in the operations that take it, so a flow's grant can
   be for one branch; a grant read by an older replica, or one whose record names an operation

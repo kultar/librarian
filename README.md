@@ -712,6 +712,11 @@ kagent, an API learned on the spot and a change approved on its page. In stills:
 </p>
 
 <p align="center">
+<img src="https://raw.githubusercontent.com/kultar/librarian/main/site/assets/screens/approve-compare.png" alt="The approval page of a plan for GitHub: a tree step with two files as it will be sent, and under it what is there now, read from GitHub: Python.gitignore is 4,728 bytes now and 21 bytes after, the other file is not there yet" width="380"><br>
+<em>What a write replaces: a file about to shrink from 4,728 bytes to one line, read from GitHub when the page was opened.</em>
+</p>
+
+<p align="center">
 <img src="https://raw.githubusercontent.com/kultar/librarian/main/site/assets/screens/grant-ahead.png" alt="The console page that gives an agent a grant ahead of time: the agent's name, the writes of the API with five ticked and merging left unticked, and the arguments that can be kept fixed, each with the writes that take it, the owner and the repository filled in" width="380"><br>
 <em>Allowing an agent ahead of time: it may open pull requests in one repository without asking, and not merge them.</em>
 </p>
@@ -734,7 +739,8 @@ person for it is cancelled, and its file leaves the record), **invalidate a cred
 give it, **choose its authentication** when the spec and the model couldn't tell, **change any
 operation's decision** (read, write approved each time, write approved automatically with a daily
 cap, or exclude; enabling writes asks for a write credential when the entry has none),
-**allow slashes** in path arguments that are file paths or refs, **re-check** its source, and
+**allow slashes** in path arguments that are file paths or refs, **say what approvers see**
+beside a write (what is there now, read from the API), **re-check** its source, and
 **clear a suspension**. Every decision is saved to the database and in effect at once; the
 API's page shows where it was written to the record, and offers to try again when GitHub
 refused. Large APIs are shown by group (the spec's tags), with the
@@ -802,6 +808,17 @@ time: no grant covers one, from the config file either. The task waits in `AUTH_
 completes on its own after the decision. What the API answered a write it refused is quoted in
 the outcome, in the channel and for the agent: `HTTP 422. The API said: Update is not a fast
 forward`.
+
+**What a write replaces.** The page shows the request as it will be sent, and a request
+does not say what it replaces: a file's new text looks the same whether the file had one
+line or two thousand. A write can say how to read what is there now (`compare` in its
+[registry entry](docs/registry.md#what-the-approver-is-shown-compare), or *what approvers
+see* under the write on the console's API page). The page then shows each thing's size now
+beside its size after, as in the picture above: for GitHub's `git_create-tree`, every file
+of the new tree against the tree it builds on. The read is made when an approver opens the
+page, as a read with the API's read credential; an operation that is not a read is never
+sent, and the agent that asked for the write is not shown the answer.
+
 A write asked for again while it waits is the same request, with one card, whichever replica is
 asked; of two decisions made at the same moment, the first is the decision.
 Grants are adjusted or revoked from the console's Grants page at any time; `writes.max_grant_days`

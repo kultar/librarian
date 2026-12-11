@@ -229,6 +229,61 @@ class Origin(StrEnum):
 
 MAX_SHAPE_PATHS = 200
 
+_FIELD_PATH = r"^[A-Za-z0-9_\-]+(\.[A-Za-z0-9_\-]+)*$"
+
+
+class Comparison(StrictModel):
+    """What an approver is shown beside a write: what is there now, next to what the
+    write puts there.
+
+    An approval page shows the request as it will be sent. It cannot show what the
+    request replaces: a file's new text looks the same whether the file had one line or
+    two thousand. Where the API can be asked, the entry says how: a read operation of the
+    same API, its arguments taken from the write, and how the things the write carries
+    are matched with the things the read answers with. The page then shows, for each,
+    the size now and the size after.
+
+    The example this was made for, GitHub's `git_create-tree` (each file's whole text),
+    compared with the tree it builds on:
+
+        compare:
+          read: git_get-tree
+          args: {owner: "{owner}", repo: "{repo}", tree_sha: "{body.base_tree}", recursive: "1"}
+          items: tree
+          now: tree
+          key: path
+          size: content
+          size_now: size
+    """
+
+    # A read operation of this API. Only ever sent as a read, when the page is opened.
+    read: str = Field(min_length=1, max_length=200)
+    # Its arguments: "{name}" is an argument of the write, "{body.a.b}" a field of its
+    # body; anything else is the text itself.
+    args: dict[str, str] = Field(default_factory=dict[str, str], max_length=20)
+    # In the write's body: the list of things it puts in place. None: the body is the thing.
+    items: str | None = Field(default=None, pattern=_FIELD_PATH, max_length=200)
+    # In the read's answer: the list of what is there now. None: the answer is the thing.
+    now: str | None = Field(default=None, pattern=_FIELD_PATH, max_length=200)
+    # The field that names a thing in both lists (a path, an id).
+    key: str | None = Field(default=None, pattern=_FIELD_PATH, max_length=200)
+    # In a thing of the write: the text whose size is compared, and how it is carried.
+    size: str = Field(pattern=_FIELD_PATH, max_length=200)
+    encoding: Literal["text", "base64"] = Field(
+        default="text", exclude_if=lambda value: value == "text"
+    )
+    # In a thing of the answer: its size now in bytes (a number), or a text to measure.
+    size_now: str = Field(pattern=_FIELD_PATH, max_length=200)
+
+    @model_validator(mode="after")
+    def _lists_have_a_key(self) -> Comparison:
+        if (self.items is None) != (self.now is None) or (self.items is None) != (self.key is None):
+            raise ValueError(
+                "compare: `items`, `now` and `key` go together (the two lists and the field "
+                "that names a thing in both), or none of them (one thing against one)"
+            )
+        return self
+
 
 class Operation(StrictModel):
     id: str
@@ -259,6 +314,10 @@ class Operation(StrictModel):
     )
     # May an approval of this operation be remembered as a grant? Never for DELETE.
     rememberable: bool | None = None
+    # For a write: how to read what is there now, shown to the approver beside what the
+    # write puts there. Omitted from dumps when unset, so entries written here still
+    # load on versions that do not have it.
+    compare: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
     origin: Origin = Origin.MANUAL
     # For docs-learned operations: the verbatim passage that describes it, and where.
     evidence: str | None = Field(default=None, max_length=1000)
