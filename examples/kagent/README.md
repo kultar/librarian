@@ -79,7 +79,7 @@ These are the lines that give a kagent Agent librarian:
       skills:                         # optional: how to use the tools well
         - name: librarian
           source:
-            oci: ghcr.io/kultar/librarian@sha256:113fe596...
+            oci: ghcr.io/kultar/librarian@sha256:e53bb0c4...
             path: skills/librarian
 ```
 
@@ -185,6 +185,15 @@ kubectl delete namespace librarian
   It can be read from at once, and shows on the console for a person to review. Where an
   API needs a key, a person types it into a page: steps 2 and 3 of
   [getting started](../../docs/getting-started.md).
+- **Files, and a file too large to read.** The agent's sandbox has a shell, and the skill
+  brings scripts for it (in the sandbox under `/skills/librarian`): a file is uploaded
+  with `upload.sh` and named in a write, so that the agent does not type it, and a large
+  answer is saved whole with the command its `too_large` answer gives. Tell the agent
+  where its sandbox reaches librarian, in its instructions or as `LIBRARIAN_URL` in the
+  sandbox: the address its tools are set up with, without `/mcp`
+  (`http://librarian.librarian.svc.cluster.local:8080` here; the sandbox is let through
+  to that exact name and port and to no other).
+  [Files, for code beside an agent](../../README.md#files-for-code-beside-an-agent).
 - **A cluster other people use.** Sign-in for approvers, Slack, Postgres:
   [deploy](../../docs/deploy.md).
 - **More of kagent.** Plans of several writes, an agent with only some of the tools, kagent's
@@ -204,6 +213,18 @@ a cluster made for it. In the nine writes and ten plans asked for that day the a
 the body the API takes every time. Asked afterwards whether a write approved late had gone
 through, it looked and said so five times of six; once it answered from memory that the
 write was still waiting, although it had been made.
+
+On 2026-12-24 its first steps were run again from a clone of the `v0.27.0` tag, with
+librarian 0.27.0 as published and the skill from its image: the cluster, the install, the
+Agent ready, a read, and a write approved on its page while the agent waited. The later
+steps (a write approved late, the grant) were not repeated. With a stand-in for the demo
+API that holds one record of 850 kB in 20,000 lines, the same Agent was then asked three
+things. Which lines in a range are marked: it called `execute` with `find` and `lines` and
+named them. To save the record with its shell: it ran the command from the `too_large`
+answer and had the file, with the right SHA-256. To add a file from its sandbox as a
+comment without typing it: it ran `/skills/librarian/upload.sh`, named the upload in the
+write, and after the approval the API had the file's text. Its instructions said where the
+sandbox reaches librarian, as under [Next](#next).
 
 Plans were run the same day, with the skill of 0.24.0 and with this release's. Before any
 grant a plan of two comments waited for a person. Approved with *Approve and allow similar

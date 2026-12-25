@@ -47,5 +47,5 @@ spec:
       skills:
         - name: librarian
           source:
-            oci: ghcr.io/kultar/librarian@sha256:113fe5965a31dc0bb405c1d31a26116036694850aa7d1a63a6b1ce02293f483d
+            oci: ghcr.io/kultar/librarian@sha256:e53bb0c49601e1d2e2b127da3739861024d32450990c5d79635a53c1d51313d8
             path: skills/librarian
