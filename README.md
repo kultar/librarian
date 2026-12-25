@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.26)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.27)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.26.0
+docker pull ghcr.io/kultar/librarian:0.27.0
 ```
 
 ### What happens on a request
@@ -1678,6 +1678,16 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   in the registry or on the console), and the page shows each thing's size now beside its
   size after. The read is made when an approver opens the page, only ever as a read, and
   the agent is not shown the answer
+- **v0.27**: files for code beside an agent, and a text too large to hand over. A model
+  types a file badly and cannot type an image, but an agent's sandbox has a shell. Code
+  there uploads a file over plain HTTP (`/v1/uploads`) and a write names it
+  (`{"$upload": ...}`), with its size and hash on the approval page; it sends a plan itself
+  (`/v1/plan`) and gets a read's answer as the bytes it came in (`/v1/raw`). Scripts for
+  it come with the skill, down to a repository fetched whole and pushed back as one plan.
+  And an answer that is one large text is no longer a dead end: `execute` gives the lines
+  asked for (`lines`) or the lines that contain a text (`find`), `too_large` says so and
+  holds the command that gets all of it into a file, and an answer that was withheld is
+  in the audit trail
 
 ### Next
 
