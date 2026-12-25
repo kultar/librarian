@@ -282,6 +282,9 @@ Pending = tuple[
 ]
 
 
+# The events that are shown as something that did not go through.
+BAD_EVENTS = ("denied", "write_denied", "too_large")
+
 EVENT_LABELS = {
     "call": "Read",
     "write": "Write",
@@ -326,6 +329,7 @@ EVENT_LABELS = {
     "compare_set": "Comparison set",
     "redirect_hosts_set": "Download hosts set",
     "upload": "Upload",
+    "too_large": "Answer too large",
     "auth_set": "Authentication set",
     "person_disconnected": "Signed out",
     "signins_checked": "Sign-ins checked",
@@ -380,7 +384,7 @@ def _activity_rows(events: list[AuditEvent], *, show_api: bool = True) -> str:
         what = e(ev.operation or "")
         if show_api and ev.api:
             what = f"<a href='/apis/{e(ev.api)}'>{e(ev.api)}</a>" + (f" / {what}" if what else "")
-        bad = ev.event in ("denied", "write_denied") or (ev.status_code or 0) >= 400
+        bad = ev.event in BAD_EVENTS or (ev.status_code or 0) >= 400
         cls = " class=bad" if bad else ""
         rows.append(
             f"<tr><td>{_when(ev.ts)}</td><td{cls}>{e(_event_label(ev))}</td><td>{who}</td>"

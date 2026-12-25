@@ -319,7 +319,13 @@ audited; and the operator, through the database, the config and the registry dir
   passed on as text, `NaN` and `Infinity` as `null`, half a Unicode surrogate pair as the
   replacement character, and nothing a terminal would act on reaches the log.
 - **What goes back to an agent is bounded too.** Over MCP a tool result of more than
-  `mcp_max_result_bytes` is not sent: the agent gets the answer's outline and asks for less.
+  `mcp_max_result_bytes` is not sent: the agent gets the answer's outline and asks for less,
+  or for some lines of a text. That it was not sent is in the audit trail (`too_large`).
+  The answer may name an address for code beside the agent: the host the agent's own
+  request named (`Host`, or `X-Forwarded-Host`), repeated only where it is a host and a
+  port and nothing else, with the port of `a2a_url` where that is the same Service and the
+  request named none. It goes back to the caller that sent it and to nobody else, and
+  it gives that caller nothing: a request to `/v1/raw` is checked like any call.
   What `capabilities` answers stays under `capabilities_max_bytes` however many APIs and
   operations the registry holds, so learning one more large API cannot push every agent's
   first answer out of its context. What it leaves out it says, and it names only what that

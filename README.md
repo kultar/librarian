@@ -126,7 +126,7 @@ GitHub is written to, never asked: nothing merged or edited there changes what a
 
 | Skill | What it does | LLM? |
 |---|---|---|
-| `execute` | Run one read operation: `{"skill":"execute","api":"jira","operation":"getIssue","args":{"issueIdOrKey":"ABC-1"}}`. Optional `select` (dotted paths, e.g. `["fields.summary"]`), `max_pages`, and `accept` (one media type to ask the API for in place of JSON: `"application/vnd.github.raw"` gives a file from GitHub as text) | No |
+| `execute` | Run one read operation: `{"skill":"execute","api":"jira","operation":"getIssue","args":{"issueIdOrKey":"ABC-1"}}`. Optional `select` (dotted paths, e.g. `["fields.summary"]`), `max_pages`, and `accept` (one media type to ask the API for in place of JSON: `"application/vnd.github.raw"` gives a file from GitHub as text). Of an answer that is text, `lines` (`[first, last]`) gives those lines and `find` the lines that contain a text ([more](#big-apis)) | No |
 | `capabilities` | List APIs and read operations, each with the arguments it takes (`args`; `team?` may be left out): `{"skill":"capabilities","query":"issues"}`, with `"api":"jira"` that API alone, and with `"api"` and `"operation"` that operation in full, with what its body holds. An agent that may ask for writes on an API also gets its `write_operations`, each with whether writes through it are `enabled`. An answer too large for an agent's context is shortened and says how to see the rest ([more](#big-apis)) | No |
 | `onboard` | Learn an API: `{"skill":"onboard","api":"jira","spec_url":"https://..."}`, `"base_url"` to auto-discover, or `"docs_url"` + `"base_url"` when there is no spec | No |
 | `write` | Change data, with human approval or a grant: `{"skill":"write","api":"jira","operation":"addComment","args":{...},"body":{...},"reason":"why"}`. Optional `idempotency_key`: a repeat returns the first result instead of running again. The answer says how it ran (approved by whom, under which grant, or automatically) | No |
@@ -260,8 +260,8 @@ Three things keep it well-behaved behind any of them:
 
 - **An answer never breaks on the way.** Gateways and MCP clients stop at a megabyte or two
   and say only that a message could not be sent. A tool result that large is never sent: the
-  agent gets the answer's outline and asks for less (`mcp_max_result_bytes`, under
-  [Big APIs](#big-apis)).
+  agent gets the answer's outline and asks for less, or reads a large text a part at a time
+  (`mcp_max_result_bytes`, under [Big APIs](#big-apis)).
 - **The first answer fits in an agent's context.** `capabilities` is what an agent asks
   first, and agent clients warn about a tool result of tens of thousands of tokens, put it
   aside in a file, or refuse it. Its answer stays under `capabilities_max_bytes` however many
@@ -302,7 +302,9 @@ Set `otel_enabled: true` (install the `otel` extra; the Docker image has it) and
 - **Metrics**: `librarian.api.calls` (by API, operation, caller, status class),
   `librarian.api.call.duration`, `librarian.policy.denials`, `librarian.credential.requests`.
 
-The JSONL audit log is separate and always on.
+The JSONL audit log is separate and always on. Besides every call, write and decision it
+records what an agent did not get: `denied`, with the reason, and `too_large`, an answer
+that was read and was too large to hand over, with its sizes and the address asked for.
 
 ## Big APIs
 
@@ -371,6 +373,53 @@ The JSONL audit log is separate and always on.
   handed over at all: megabytes are no use to a model, and MCP clients and gateways on the
   way refuse them with errors that say nothing. The agent gets `too_large` with an
   **outline** instead (the fields, how many items a list has), and asks again with `select`.
+  Where most of the answer is one text inside it (a file that the API holds encoded in one
+  field), the answer names that field.
+- **A text too large to hand over.** One file of 700 KB is an answer `select` cannot make
+  smaller: a text has no fields. It has lines, and `execute` takes two arguments for an
+  answer that is text (what `accept` asked for, usually). `"lines": [400, 800]` gives those
+  lines, counted from 1, and `"lines": [400]` as many as one part holds from there.
+  `"find": "refund"` gives the lines that contain that text (letters in either case), each
+  led by its number as `grep -n` writes them, among `lines` where both are given. The answer
+  then has `part`: which lines these are, how many lines and bytes the text has, its
+  SHA-256 (the same in every part of one version of the file), where to go on
+  (`next_line`), and in words what the agent has to know (`note`: fewer lines than asked
+  for, a line that was cut). A part holds about 50 KB, some twelve thousand tokens, and
+  less where `mcp_max_result_bytes` is set low: it is sized so that it fits a tool result
+  whatever the text is made of, so an agent that goes on always gets a part and never
+  `too_large` again. Of a line longer than 2,000 characters the beginning is handed over
+  and its length is said. One call lists at most 200 matching lines. Every part is a call
+  to the API and is checked and recorded as one; librarian reads up to
+  `max_response_bytes` of an answer, so that is the most text that can be read this way.
+  `too_large` for a text says all of this to the agent in place of the advice about
+  fields: how large the text is, `lines`, `find`. And where the agent has a shell, the
+  answer holds what gets the whole text into a file (`download`): a command that sends
+  the request to [`/v1/raw`](#files-for-code-beside-an-agent) with `wget` (`command`),
+  the same with `curl` (`or_with_curl`), and the request itself, for the skill's
+  `download.sh`. The
+  commands need nothing but a shell: told only what to send where, an agent on kagent
+  without the script went to the API's own address, and then read the text through its
+  tools a part at a time. The address in them is the one the agent's own
+  tool call came to, as the agent's side wrote it: the one name known to work from where
+  the agent is. A sandbox on kagent with Agent Substrate is let through to the exact name
+  and port its tools are set up with and to nothing else: the same name without the port,
+  and the Service's short name that the chart writes as `a2a_url`, are both answered 403
+  there. Two things can change the name on the way. A gateway in front that calls
+  librarian by another name says the one it was called by in `X-Forwarded-Host` (and
+  `X-Forwarded-Proto`, `X-Forwarded-Port`), and those are used. One that passes the name
+  on without its port (Agent Substrate's does) leaves the port to be found: where
+  `a2a_url` names the same Service, by its short or its full name, the port and the
+  scheme are taken from it. Where the sandbox has `LIBRARIAN_URL` in its environment, the
+  commands use that instead, and `LIBRARIAN_KEY` where agents have keys.
+  A request for several pages gets no such command: a raw download is one answer.
+  What an API refused a call with is never cut to lines, so that a refusal is read as what
+  it is; when it is too large itself, the agent gets how it begins (`begins`) with the
+  API's status. Over A2A, `lines` and `find` work the same; an A2A answer has no such limit.
+- **On record.** An answer that was read and not handed over is in the audit trail as an
+  event of its own, `too_large`: the agent, the operation, the size as sent, the limit,
+  whether it was a text, and the address that was asked for (with no credential in it).
+  The console's Activity page shows it as *Answer too large*. The read itself is recorded
+  as the read it was, with the API's status.
 - **An answer in another form than JSON.** GitHub answers a file as JSON with the content
   base64-encoded, which a model cannot read, and as plain text when asked for it. `execute`
   takes `accept` for that: one media type, sent as the request's `Accept` header in place of
@@ -736,7 +785,7 @@ own: the same rules, limits, approvals and audit record.
 |---|---|---|
 | `POST /v1/uploads` | the bytes of one file | `{"upload": "<id>", "bytes": ..., "sha256": ..., "text": true, "kept_until": ...}`; the id, the hash and `text` also as headers (`X-Librarian-Upload`, `X-Librarian-Sha256`, `X-Librarian-Text`) |
 | `POST /v1/plan` | what `write_plan` takes, as JSON | what `write_plan` answers; its `status` and `approval` also as headers (`X-Librarian-Status`, `X-Librarian-Approval`) |
-| `POST /v1/raw` | what `execute` takes, as JSON (without `select` and `max_pages`) | the API's answer as the bytes it came in, with its status and content type, and where it came from in `X-Librarian-Url` |
+| `POST /v1/raw` | what `execute` takes, as JSON (without `select`, `max_pages`, `lines` and `find`) | the API's answer as the bytes it came in, with its status and content type, and where it came from in `X-Librarian-Url` |
 
 **A write names an upload** where the content goes, in a `write`, a `write_plan` or a plan
 sent to `/v1/plan`: `{"content": {"$upload": "<id>"}}`, or
@@ -812,7 +861,9 @@ sh github-push.sh work/ agent/billing "Billing: add tax"     # or: ... "message"
 ```
 
 `upload.sh` prints the reference to put in a write's body; `download.sh` keeps a read's
-answer in a file. `github-snapshot.sh` downloads the archive of a commit and records every
+answer in a file. An agent that asks `execute` for an answer too large to hand over is
+given the request for it, and a `wget` command that does the same without the script
+([a text too large to hand over](#big-apis)). `github-snapshot.sh` downloads the archive of a commit and records every
 file's hash. `github-push.sh` uploads the files that changed since, each checked against
 its hash on arrival, and sends one plan: a blob for each file that is not text, a tree
 (changed and new files by reference, deleted ones named as gone), a commit on the
@@ -1183,7 +1234,7 @@ name in capitals, with `__` between the levels (`writes.max_grant_days` is
 | `host` | `127.0.0.1` | Address the listener for agents (A2A and MCP) binds to |
 | `port` | `8080` | Its port |
 | `public_url` | `http://127.0.0.1:8080` | Where approvers' browsers reach the pages; every link librarian sends starts with it |
-| `a2a_url` |  | The A2A address advertised in the agent card, when agents and people reach librarian at different addresses. Default: `public_url` |
+| `a2a_url` |  | The A2A address advertised in the agent card, when agents and people reach librarian at different addresses. Default: `public_url`. Its port and scheme also complete the address a `too_large` answer gives for `/v1/raw`, where an agent's request named the same Service without them ([more](#big-apis)) |
 | `pages_host` | `127.0.0.1` | Address of the separate listener for the pages and the console (see `pages_port`) |
 | `pages_port` |  | Serve the pages and the console on their own listener. Needed with `approvers.mode: trusted_header`, so that only the sign-in proxy reaches them; the agents' listener then serves no pages |
 | `mcp_enabled` | `true` | Serve the skills as MCP tools at `/mcp` |
@@ -1219,7 +1270,7 @@ name in capitals, with `__` between the levels (`writes.max_grant_days` is
 | `rate_limit_per_minute` | `60` | Reads one agent may make on one API in a minute |
 | `request_timeout_seconds` | `30` | How long connecting to an API, or waiting for the next part of its answer, may take. One request as a whole may take twice this |
 | `max_response_bytes` | `2000000` | An answer longer than this is cut off and marked `truncated` |
-| `mcp_max_result_bytes` | `1000000` | The largest MCP tool result `execute` sends, in bytes as sent (an answer travels twice in one, as structured content and as text). A larger one comes back as its outline and how to ask for less; `0`: no limit |
+| `mcp_max_result_bytes` | `1000000` | The largest MCP tool result `execute` sends, in bytes as sent (an answer travels twice in one, as structured content and as text). A larger one comes back as its outline and how to get what is needed of it (fewer fields; of a text, some lines, or all of it into a file); `0`: no limit |
 | `mcp_max_wait_seconds` | `50` | The longest `write_status` waits for a write to end when an agent asks it to (`wait_seconds`). Keep it under the request timeout of your MCP clients and gateways; `0`: never wait |
 | `capabilities_max_bytes` | `16000` | The largest answer `capabilities` gives, in bytes of JSON (over MCP it is sent twice, the second time as indented text of about 1.7 times that size). A larger one has its lists of operations cut and says how to see the rest ([Big APIs](#big-apis)); at least 2,000, or `0`: no limit of its own |
 | `allow_provisional` | `true` | Whether a learned API can be read from before a person has approved it |

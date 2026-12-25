@@ -27,15 +27,25 @@ with where it came from. What it refuses, you cannot get another way, and should
    - Ask only for what you need: `select` takes dotted paths, and lists are followed, so
      `["issues.key", "issues.fields.summary"]` returns those two fields of every issue.
    - `status: "too_large"` means the answer was not sent because it would not have fitted.
-     `outline` shows its fields and how many items its lists have. Call `execute` again with
-     `select` for the fields you need, or with arguments that narrow the request.
+     `outline` shows what is there, and `message` says how to get what you need of it. For
+     an answer with fields: call `execute` again with `select` for the fields you need, or
+     with arguments that narrow the request.
+   - A text too large to hand over (a big file) you read where it matters, not whole.
+     `find` gives the lines that contain a text, each with its number:
+     `"find": "def refund"`. `lines` gives the lines you name, counted from 1:
+     `"lines": [1180, 1260]`, or `"lines": [1180]` for as many as fit from there. `part`
+     says which lines you have, how many the text has, and where to go on (`next_line`);
+     read its `note`. Find first, then read around what you found. Where you have a shell
+     and need the whole file, the `too_large` answer holds the command for it under
+     `download` (see [Files](#files-do-not-type-them)): put the name of the file to keep
+     it in where it says FILE, and run it as it is. Do not go to the API's own address.
    - More than one page: `max_pages` (up to 20).
    - Where an API can give the answer in another form than JSON, ask for it with `accept`,
      one media type. GitHub holds a file base64-encoded in its JSON, which is no use to you:
      `"accept": "application/vnd.github.raw"` gives the file as text, and
      `application/vnd.github.diff` a pull request or a commit as a diff. `data` is then that
-     text. Leave `accept` out when JSON is what you want. An answer that is not text (an
-     image) is not handed over: `error` says what it was.
+     text, and `lines` and `find` work on it. Leave `accept` out when JSON is what you want.
+     An answer that is not text (an image) is not handed over: `error` says what it was.
 3. `fetch`, where you have it, answers a request in plain language by making the reads itself.
    It is slower than `execute`; use it when you do not know which operations to call.
 
@@ -103,7 +113,11 @@ environment: where librarian is served, which is the address of this tool server
   unless a write names it; after that, upload the file again.
 - **Getting a file.** `download.sh '<what execute takes, as JSON>' OUT` keeps the API's
   answer in the file OUT, as the bytes it came in. Use it for anything you will not read
-  yourself: an archive, an image, a large file. To read an answer, use `execute`.
+  yourself: an archive, an image, a large file. To read an answer, use `execute`. When
+  `execute` answers `too_large`, its answer holds the request (`download.request`: give
+  it to `download.sh` as it is) and a `wget` command that does the same by itself
+  (`download.command`), with the address to use where `LIBRARIAN_URL` is not set. A file you got
+  this way you search and read with your own tools (`grep -n`, `sed -n '1180,1260p'`).
 - **A repository on GitHub.** `github-snapshot.sh OWNER REPO REF DIR` puts the
   repository's files into `DIR`. Edit them there in place, then run
   `github-push.sh DIR BRANCH "MESSAGE"` (add `new` to create the branch). It uploads what

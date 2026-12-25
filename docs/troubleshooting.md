@@ -32,11 +32,49 @@ The answer would have made an MCP tool result of more than `mcp_max_result_bytes
 sent, which is about 480 KB of data: a result carries an answer twice, as structured content
 and as text). The outline lists the answer's fields and how many items its lists have: call
 again with `select` for the fields needed, narrow the request with the operation's arguments,
-or read fewer pages. Results that large fail on the way otherwise, with errors that name no
+or read fewer pages. An answer that is one text (a file asked for with `accept`) has no
+fields: the message then gives the text's size and says to read the part needed, with
+`lines` (`[first, last]`) or `find` (the lines that contain a text, with their numbers), and
+where the agent has a shell the answer holds a command that gets the whole text into a
+file (`download.command`, with `wget`; `download.or_with_curl`). An agent on a version before these arguments tries other operations for
+the same file instead, and gets the same answer for each. Results that large fail on the way otherwise, with errors that name no
 reason: an MCP client reading the result as one event stops at 1 MiB ("Server-sent event
 exceeded the 1048576 byte limit"), and agentgateway holds at most 2 MiB of an MCP answer
 ("failed to send message"). To allow more, raise the setting together with those limits
 (agentgateway: `frontendPolicies.http.maxBufferSize`). A2A answers are not affected.
+
+**Which answers were too large, and for whom?**
+Each is in the audit trail as an event `too_large` (the read itself is a `call` with the
+API's status, as always): the agent, the API and operation, the size as sent and the limit,
+whether it was a text or had fields (`kind`), and the address that was asked for. Search the
+audit log for `"event": "too_large"`, or look at the console's Activity page, which shows
+them as *Answer too large*.
+
+**The command a `too_large` answer gives names an address the agent's sandbox cannot reach.**
+It names the address the agent's own tool call came to (the request's `Host`, or
+`X-Forwarded-Host` where a gateway in front sets it). Where that name arrives without its
+port, as it does through Agent Substrate's gateway, the port is taken from `a2a_url` when
+that names the same Service (the chart sets it so). The address is wrong only where
+something between the agent and librarian calls librarian by another name and does not
+say so, or drops the port where `a2a_url` is not set: then give the sandbox
+`LIBRARIAN_URL` in its environment, set to the address its tools use without `/mcp`. The
+command uses it where it is set, and so do the skill's other scripts.
+Where code beside the agent has no way to librarian at all, the agent reads the text by its
+lines; switching raw downloads off (`files.download_max_bytes: 0`) takes the command out
+of the answer.
+
+**The script says "librarian does not know who is asking", or the command fails with HTTP 401.**
+The request reached librarian with no identity it knows. Where agents have keys, the
+sandbox needs `LIBRARIAN_KEY`. Where a platform signs the agent's requests (Agent
+Substrate), it signs the ones to the hosts in the agent's egress policy: the address has to
+be the same host the agent's tools are set up with. Behind a gateway that holds one key for
+every agent (LiteLLM), code beside an agent has no identity of its own, and only the tools
+work.
+
+**`lines` or `find` came back with the whole answer and a warning.**
+The answer was not a text: it has fields, and they are for `select`. Where the API can give
+the content as text, ask for it with `accept` (for a file on GitHub,
+`application/vnd.github.raw`) and use `lines` and `find` on that.
 
 **A file from GitHub arrives base64-encoded, and the agent cannot read it.**
 That is how GitHub's JSON holds a file. Ask for the file as text: `execute` with

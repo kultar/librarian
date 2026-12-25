@@ -64,7 +64,7 @@ from librarian.registry.models import (
     is_reserved_secret,
 )
 from librarian.secrets import SecretStore
-from librarian.shaping import get_path, select, set_path
+from librarian.shaping import get_path, select, set_path, text_part
 
 log = logging.getLogger(__name__)
 
@@ -605,6 +605,17 @@ class Executor:
             error = not_text
         if request.select:
             data = select(data, request.select)
+        warnings = self.observations.warnings(entry, op)
+        part = None
+        if (request.lines or request.find) and ok:
+            # Some lines of a text, where the caller asked for that. What an API
+            # answered a call it refused is its reason, and is handed over whole.
+            if isinstance(data, str):
+                data, part = text_part(
+                    data, request.lines, request.find, request.part_bytes, incomplete=truncated
+                )
+            else:
+                warnings = [*warnings, NOT_A_TEXT]
         return CallResult(
             status_code=status_code,
             ok=ok,
@@ -612,8 +623,9 @@ class Executor:
             truncated=truncated,
             content_type=content_type,
             error=error,
-            warnings=self.observations.warnings(entry, op),
+            warnings=warnings,
             provenance=provenance,
+            part=part,
         )
 
     async def execute_write(
@@ -1429,6 +1441,13 @@ _HALF_PAIR = re.compile("[\ud800-\udfff]")
 
 # What text does not hold and nearly every other kind of file does, early on.
 _BINARY = b"\x00"
+
+# Told where `lines` or `find` came with a call whose answer has no lines.
+NOT_A_TEXT = (
+    "`lines` and `find` are for an answer that is text, and this one is not: it is handed "
+    "over as it is. Use `select` for its fields, or ask the API for a text with `accept` "
+    "where it has one."
+)
 
 
 def _not_text(content_type: str, size: int, cut: bool) -> str:

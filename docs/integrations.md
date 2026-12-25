@@ -51,6 +51,8 @@ What an agent's client does with a large tool result differs (Claude Code warns 
 tokens and puts text above 50,000 characters into a file), so librarian keeps its own answers
 in bounds: `capabilities` stays under `capabilities_max_bytes` and says how to see what it
 left out, and `execute` answers `too_large` with an outline past `mcp_max_result_bytes`
+and says how to get what is needed of it: fewer fields, or, of a large text, some lines
+(`lines`, `find`) or all of it into a file where the agent has a shell
 ([README](../README.md#big-apis)).
 
 ### The skill
@@ -58,7 +60,8 @@ left out, and `execute` answers `too_large` with an outline past `mcp_max_result
 [`skills/librarian`](../skills/librarian/SKILL.md) is an
 [Agent Skill](https://agentskills.io): a `SKILL.md` an agent reads when a task calls for it.
 It says what the tool descriptions have no room for: how to ask only for the fields needed,
-or for a file as text where an API's JSON holds it encoded, what to do with `too_large`, how
+or for a file as text where an API's JSON holds it encoded, how to read a large text where
+it matters and what to do with `too_large`, how
 to give a reason an approver can judge, how to wait for the decision instead of asking again,
 and that a refusal is a decision and not an obstacle. Copy
 the folder to where your harness looks for skills. It is also in librarian's image, at

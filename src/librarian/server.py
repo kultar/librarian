@@ -101,7 +101,9 @@ def build_agent_card(librarian: Librarian, *, require_auth: bool | None = None) 
                 'Send a data part: {"skill":"execute","api":"jira","operation":"getIssue",'
                 '"args":{"issueIdOrKey":"ABC-1"}}. Optional: "select" (dotted paths to keep), '
                 '"max_pages", and "accept" (one media type to ask the API for in place of '
-                'JSON, e.g. "application/vnd.github.raw" for a file as text).'
+                'JSON, e.g. "application/vnd.github.raw" for a file as text). Of an answer '
+                'that is text: "lines" ([first, last], counted from 1) for those lines only, '
+                '"find" for the lines that contain a text, each with its number.'
             ),
             tags=["api", "read-only", "deterministic"],
             examples=['{"skill":"execute","api":"github","operation":"repos_get","args":{}}'],
@@ -369,7 +371,17 @@ class LibrarianExecutor(AgentExecutor):
             request = CallRequest.model_validate(
                 {
                     k: command[k]
-                    for k in ("api", "operation", "args", "body", "max_pages", "select", "accept")
+                    for k in (
+                        "api",
+                        "operation",
+                        "args",
+                        "body",
+                        "max_pages",
+                        "select",
+                        "accept",
+                        "lines",
+                        "find",
+                    )
                     if k in command
                 }
             )

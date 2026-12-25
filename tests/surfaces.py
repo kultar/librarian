@@ -235,8 +235,12 @@ async def served(
 
 
 @asynccontextmanager
-async def mcp_at(base: str) -> AsyncGenerator[ClientSession]:
-    http = httpx2.AsyncClient(headers={"Authorization": "Bearer key-a"}, timeout=30)
+async def mcp_at(base: str, headers: dict[str, str] | None = None) -> AsyncGenerator[ClientSession]:
+    """An agent's MCP session with a served librarian. `headers`: more of them, as a
+    gateway in front would add."""
+    http = httpx2.AsyncClient(
+        headers={"Authorization": "Bearer key-a", **(headers or {})}, timeout=30
+    )
     async with (
         http,
         streamable_http_client(f"{base}/mcp", http_client=http) as (read, write),

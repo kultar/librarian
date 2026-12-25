@@ -267,11 +267,11 @@ def file_routes(librarian: Librarian) -> list[Route]:
             return _refused(
                 400, 'send what `execute` takes, as JSON: {"api": ..., "operation": ...}'
             )
-        if wanted.select or wanted.max_pages != 1:
+        if wanted.select or wanted.max_pages != 1 or wanted.lines or wanted.find:
             return _refused(
                 400,
-                "`select` and `max_pages` do not apply here: a raw download is one answer, "
-                "as it came. Use `execute` for an answer to read.",
+                "`select`, `max_pages`, `lines` and `find` do not apply here: a raw download "
+                "is one answer, as it came. Use `execute` for an answer to read.",
             )
         try:
             async with asyncio.timeout(RAW_WAIT_SECONDS):

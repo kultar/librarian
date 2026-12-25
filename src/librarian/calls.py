@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from librarian.registry.models import EntryStatus, Operation
+from librarian.shaping import PART_BYTES, TextPart
 
 ArgValue = str | int | float | bool | list[str] | list[int]
 
@@ -217,6 +218,35 @@ class CallRequest(BaseModel):
             )
         return wanted
 
+    # For an answer that is text (what `accept` asked for, usually): only these lines of
+    # it, counted from 1. [first, last], or [first] for as many as one part holds from
+    # there. A text too large to hand over whole is read this way, a part at a time.
+    lines: list[int] = Field(default_factory=list[int], max_length=2)
+    # For an answer that is text: only the lines that contain this (letters in either
+    # case), each with its number; among `lines` where both are given.
+    find: str | None = Field(default=None, max_length=200)
+    # The most text one such part holds, in bytes. Not for a caller to say: whoever
+    # hands the answer on (the MCP tools) says how much it can hand on.
+    part_bytes: int = Field(default=PART_BYTES, ge=1, le=PART_BYTES)
+
+    @field_validator("lines")
+    @classmethod
+    def _check_lines(cls, lines: list[int]) -> list[int]:
+        if any(number < 1 for number in lines):
+            raise ValueError("lines are counted from 1: give `lines` as [first, last]")
+        if len(lines) == 2 and lines[1] < lines[0]:
+            raise ValueError("give `lines` as [first, last], the first line before the last")
+        return lines
+
+    @field_validator("find")
+    @classmethod
+    def _check_find(cls, value: str | None) -> str | None:
+        if not (value or "").strip():  # "" for an argument that is not used
+            return None
+        if "\n" in (value or "") or "\r" in (value or ""):
+            raise ValueError("`find` looks for text inside one line: give it without a line break")
+        return value
+
 
 class Provenance(BaseModel):
     """Where a result came from, so callers can cite and auditors can trace it."""
@@ -277,3 +307,6 @@ class CallResult(BaseModel):
     # the API, or changed since it was reviewed.
     warnings: list[str] = Field(default_factory=list[str])
     provenance: Provenance
+    # Where `data` is some lines of a text answer (`lines`, `find`): which, and what the
+    # whole is. Left out of what is sent where the answer is the whole.
+    part: TextPart | None = Field(default=None, exclude_if=lambda value: value is None)
