@@ -112,6 +112,10 @@ def _write_outcome(outcome: WriteOutcome | WriteApproval, librarian: Librarian) 
     }
 
 
+# The same answer over plain HTTP (`librarian.files`), for code that sends a plan itself.
+write_answer = _write_outcome
+
+
 def build_mcp(librarian: Librarian) -> MCPServer:
     server: MCPServer = MCPServer(name="librarian", instructions=INSTRUCTIONS, version=__version__)
     read_only = ToolAnnotations(read_only_hint=True, open_world_hint=True)
@@ -257,7 +261,8 @@ def build_mcp(librarian: Librarian) -> MCPServer:
         """Request a change (e.g. add a comment). Give `body` as an object of the fields
         the operation takes, under the names `capabilities` gave you. Where it said only
         `body: true`, ask it with `api` and `operation` first: it names every field. Do
-        not guess them. Runs at once under a standing grant;
+        not guess them. A file that code uploaded (`POST /v1/uploads`) is named where its
+        content goes, `{"$upload": "<id>"}`, not typed. Runs at once under a standing grant;
         otherwise returns `pending_approval` and a human decides. Give a clear `reason`:
         the approver sees it. Use `idempotency_key` to make retries safe. If the
         operation is not enabled for writes yet, returns `write_not_enabled`: the

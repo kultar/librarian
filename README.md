@@ -721,6 +721,114 @@ kagent, an API learned on the spot and a change approved on its page. In stills:
 <em>Allowing an agent ahead of time: it may open pull requests in one repository without asking, and not merge them.</em>
 </p>
 
+## Files, for code beside an agent
+
+A model talks to librarian through tools, and a tool call's arguments are written by the
+model. For a file that means the model types the file: it shortens and paraphrases, it
+once wrote a stand-in where two thousand lines should have been, and it cannot type an image
+at all. The other way round, an archive or an image is never handed to a model. But an
+agent's sandbox usually has a shell, and code there can move files as they are. Three plain
+HTTP routes on the agents' listener let it. They are authenticated exactly as the tools are
+(the agent's key, or the token its platform attaches), so a script's request is the agent's
+own: the same rules, limits, approvals and audit record.
+
+| Route | Send | Get |
+|---|---|---|
+| `POST /v1/uploads` | the bytes of one file | `{"upload": "<id>", "bytes": ..., "sha256": ..., "text": true, "kept_until": ...}`; the id, the hash and `text` also as headers (`X-Librarian-Upload`, `X-Librarian-Sha256`, `X-Librarian-Text`) |
+| `POST /v1/plan` | what `write_plan` takes, as JSON | what `write_plan` answers; its `status` and `approval` also as headers (`X-Librarian-Status`, `X-Librarian-Approval`) |
+| `POST /v1/raw` | what `execute` takes, as JSON (without `select` and `max_pages`) | the API's answer as the bytes it came in, with its status and content type, and where it came from in `X-Librarian-Url` |
+
+**A write names an upload** where the content goes, in a `write`, a `write_plan` or a plan
+sent to `/v1/plan`: `{"content": {"$upload": "<id>"}}`, or
+`{"$upload": "<id>", "as": "base64"}` where the API takes base64 (a file that is not text).
+When the write is asked for, the reference is bound: the upload has to be that agent's own
+and still kept, and it is completed with the upload's size and SHA-256, which is what the
+approval is for (a reference may state `sha256` itself; then it has to be that file). The
+approval page lists the files the write carries, each with its size and a link to read it,
+and [compares](#writes) their sizes with what is there now. Just before the write is sent
+the bytes replace the reference and are checked against the hash: what was approved is what
+is sent. What librarian keeps of the write, in the approval and in the audit trail, is the
+reference and not the file. Only references the request itself wrote are ever opened: a
+value a plan's later step takes from an earlier step's answer is sent as it is, whatever it
+looks like.
+
+<p align="center">
+<img src="https://raw.githubusercontent.com/kultar/librarian/main/site/assets/screens/approve-files.png" alt="The approval page of a plan for GitHub that a script sent: a blob step and a tree step whose bodies name uploads by id, size and hash; under each, the files it carries with a link to read each; under the tree, what is there now: one file grows from 4,728 to 4,759 bytes, one is new, one is removed" width="380"><br>
+<em>A push sent by a script, as its approver sees it: files named by reference, each one readable, and what the tree replaces and removes, read from GitHub.</em>
+</p>
+
+An upload is kept for `files.upload_keep_minutes`, and as long again once a write names it.
+If that write has to wait for a person, it is kept until the write can no longer be
+approved. One agent may have `files.upload_kept_bytes` waiting, and one write carries at
+most four times `files.upload_max_bytes`.
+
+**A download is a read** under the agent's own rules, passed on whole or not at all: an
+answer over `files.download_max_bytes` is refused, not cut, and so is one that holds the
+credential it was asked with (bytes cannot be cleaned of it). The API's status is passed on
+with its answer; an answer that has `X-Librarian-Url` is the API's, one without is
+librarian's own. HTTP 401 from an API that librarian holds a key for is not passed on: as
+for any read it means the key is no longer good, the approvers are asked for one, and the
+script gets HTTP 409 with `credential_pending` (as it does when there is no key yet). A download is held in memory while it is passed on, so two are
+held at a time and one more waits for its turn (HTTP 503 after a minute); a caller that
+stops reading is given up on.
+
+Where an API answers a download with a redirect to another host (GitHub sends a
+repository's archive on to `codeload.github.com`), that host has to be named for the
+operation: on the console, search the API's operations for the read and follow *where a
+download may come from*, or
+`redirect_hosts` in the [registry entry](docs/registry.md#a-download-from-another-host-redirect_hosts).
+Such a redirect is followed once, over HTTPS on the usual port, without the credential, to
+a public address, and only for `/v1/raw`: a tool call is never sent on to another host.
+The link itself, which often is what lets its holder in, is used and not told: the caller
+learns the host and the path.
+
+**Where the platform signs an agent's requests** (Agent Substrate, kagent) a script has
+no key either, and it has to send an `Authorization` header all the same, with any value:
+the platform's gateway puts the agent's token in place of a header that is there, and
+passes a request without one on unsigned, which librarian answers with HTTP 401. The
+skill's scripts send the header.
+
+**For the smallest of clients.** A sandbox image often has busybox and nothing else, and
+busybox `wget` does two things a script has to know. It sends a file as a string and stops
+at the file's first zero byte, so an upload may come base64-encoded
+(`POST /v1/uploads?encoding=base64`), and the answer's SHA-256 says what arrived. And it
+reads nothing of an answer that is not a success, so every answer of these routes says its
+status in the header `X-Librarian-Http-Status`, and with `?status=200` comes as HTTP 200
+whatever it is, with librarian's reason in the body.
+
+**Scripts that do all of this come with the skill** (in the image under
+`/skills/librarian`; POSIX `sh` with `wget`, `tar`, `base64`, `sha256sum`, `sed`, `grep`,
+`awk` and `mktemp`: busybox 1.31 or later is enough). They take `LIBRARIAN_URL`, and
+`LIBRARIAN_KEY` where agents have keys:
+
+```bash
+sh upload.sh logo.png                            # {"$upload": "9c1e...", "as": "base64"}
+sh download.sh '{"api": "github", "operation": "repos_get-content", "args": {...}}' out.bin
+
+sh github-snapshot.sh acme payments main work/   # the repository's files at main, into work/
+# ... the agent edits files in work/ in place ...
+sh github-push.sh work/ agent/billing "Billing: add tax"     # or: ... "message" new
+# 4 files sent as one plan for acme/payments, branch agent/billing: pending_approval (approval 3f2a...)
+```
+
+`upload.sh` prints the reference to put in a write's body; `download.sh` keeps a read's
+answer in a file. `github-snapshot.sh` downloads the archive of a commit and records every
+file's hash. `github-push.sh` uploads the files that changed since, each checked against
+its hash on arrival, and sends one plan: a blob for each file that is not text, a tree
+(changed and new files by reference, deleted ones named as gone), a commit on the
+snapshot's commit, and the branch moved forward without force (or created, with `new`).
+The model types no file and no id; it runs the script and asks `write_status` about the
+approval it prints. What is refused is said in librarian's or GitHub's words. More than
+100 changed files are taken for a build's output and not sent
+(`LIBRARIAN_PUSH_MAX_FILES`).
+
+The scripts are run by the tests on the machine's own shell and, with
+`LIBRARIAN_TEST_SANDBOX_IMAGE=alpine:3.22`, inside a container of that image, against a
+served librarian and a stand-in for GitHub's API (`tests/test_skill_scripts.py`; the
+workflow does both with every commit). What was
+run by hand, against GitHub itself and from a kagent sandbox, is in
+[how this is tested](docs/integrations.md#how-this-is-tested).
+
 ## The console
 
 The pages listener's root (`/`) is a console for the people who run librarian, with pages for
@@ -740,7 +848,9 @@ give it, **choose its authentication** when the spec and the model couldn't tell
 operation's decision** (read, write approved each time, write approved automatically with a daily
 cap, or exclude; enabling writes asks for a write credential when the entry has none),
 **allow slashes** in path arguments that are file paths or refs, **say what approvers see**
-beside a write (what is there now, read from the API), **re-check** its source, and
+beside a write (what is there now, read from the API), **name the other host a download
+may come from** (under a read, found by searching the API's operations), **re-check** its
+source, and
 **clear a suspension**. Every decision is saved to the database and in effect at once; the
 API's page shows where it was written to the record, and offers to try again when GitHub
 refused. Large APIs are shown by group (the spec's tags), with the
@@ -815,7 +925,8 @@ line or two thousand. A write can say how to read what is there now (`compare` i
 [registry entry](docs/registry.md#what-the-approver-is-shown-compare), or *what approvers
 see* under the write on the console's API page). The page then shows each thing's size now
 beside its size after, as in the picture above: for GitHub's `git_create-tree`, every file
-of the new tree against the tree it builds on. The read is made when an approver opens the
+of the new tree against the tree it builds on, and "removed" for a file the tree no longer
+has (where the entry says how that is written: `gone`). The read is made when an approver opens the
 page, as a read with the API's read credential; an operation that is not a read is never
 sent, and the agent that asked for the write is not shown the answer.
 
@@ -1201,6 +1312,10 @@ name in capitals, with `__` between the levels (`writes.max_grant_days` is
 | `writes.grants[].notify_owner` | `true` | Post each use to the channel |
 | `writes.announce_auto` | `false` | Post every automatically approved write to the channel |
 | `writes.announce_grants` | `true` | Post every use of a grant to the channel |
+| `files.upload_max_bytes` | `5000000` | The largest file code may upload for a write to carry (`/v1/uploads`); one write may name four times that in all. `0`: no uploads |
+| `files.upload_keep_minutes` | `60` | How long an upload is kept, and as long again once a write names it. One whose write waits for a person is kept until that write can no longer be approved |
+| `files.upload_kept_bytes` | `200000000` | How much one agent may have uploaded and not yet lost to time |
+| `files.download_max_bytes` | `50000000` | The largest answer passed on as bytes (`/v1/raw`). Two are held in memory at a time, each about twice its size while it arrives. `0`: no raw downloads |
 
 **People: who an agent acts for, and who approves**
 

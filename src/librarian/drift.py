@@ -235,6 +235,7 @@ def proposed_update(current: ApiEntry, fresh: ApiEntry, changes: list[Change]) -
             "id": old.id,
             "pagination": old.pagination,
             "compare": old.compare,  # a person's, like the rest: how approvers see this write
+            "redirect_hosts": old.redirect_hosts,  # and where a download of it may come from
         }
         if same_request:
             keep |= {

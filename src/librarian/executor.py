@@ -27,12 +27,12 @@ import logging
 import math
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any, cast
-from urllib.parse import quote, quote_plus, urlencode, urljoin, urlsplit
+from urllib.parse import SplitResult, quote, quote_plus, urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -90,6 +90,16 @@ class CredentialMissing(Exception):
         # Set when the credential is the person's own (per-person OAuth): that person,
         # not the approvers, has to act.
         self.principal = principal
+
+
+@dataclass
+class Download:
+    """A read's answer as the bytes it came in (`Executor.download`)."""
+
+    status_code: int
+    content_type: str
+    data: bytes
+    url: str  # where it was read from, with no credential in it
 
 
 @dataclass
@@ -204,6 +214,154 @@ class Executor:
             telemetry.call_duration.record((time.monotonic() - started) * 1000, attributes)
             return result
 
+    async def download(self, request: CallRequest, caller: Caller, limit: int) -> Download:
+        """Run one read and return the API's answer as the bytes it came in, for code
+        that keeps them in a file. Everything before the answer is as for any read: the
+        agent's rules, the rate limit, the credential. What differs is that nothing is
+        decoded, shaped or cut: an answer over `limit` is refused, not shortened, and one
+        that holds the credential is refused too, since bytes cannot be cleaned of it."""
+        attributes: dict[str, str] = {
+            "librarian.api": request.api,
+            "librarian.operation": request.operation,
+            "librarian.caller": caller.agent,
+        }
+        with telemetry.tracer.start_as_current_span(
+            "librarian.download", attributes=attributes
+        ) as span:
+            started = time.monotonic()
+            try:
+                got = await self._download(request, caller, limit)
+            except PolicyDenied as exc:
+                telemetry.denials.add(1, {"librarian.api": request.api})
+                span.set_attribute("librarian.denied", exc.reason)
+                raise
+            except CredentialMissing as exc:
+                span.set_attribute("librarian.credential", exc.reason)
+                raise
+            except ApiUnavailable as exc:
+                span.set_attribute("librarian.unavailable", exc.reason)
+                telemetry.calls.add(1, {**attributes, "http.status_class": "none"})
+                raise
+            span.set_attribute("http.response.status_code", got.status_code)
+            span.set_attribute("url.full", got.url)
+            labels = {**attributes, "http.status_class": telemetry.status_class(got.status_code)}
+            telemetry.calls.add(1, labels)
+            telemetry.call_duration.record((time.monotonic() - started) * 1000, attributes)
+            return got
+
+    async def _download(self, request: CallRequest, caller: Caller, limit: int) -> Download:
+        if self.policy.registry.get(request.api) is None:
+            await self.policy.registry.refresh_stored()
+        decision = self.policy.check(request, caller)
+        limited = None
+        if decision.allowed and decision.entry is not None:
+            limited = await self.policy.rate_limited(caller, decision.entry)
+        if not decision.allowed or decision.entry is None or decision.operation is None or limited:
+            reason = limited or decision.reason
+            await self.audit.record(
+                AuditEvent(
+                    event="denied",
+                    caller=caller.agent,
+                    principal=caller.principal,
+                    api=request.api,
+                    operation=request.operation,
+                    detail=reason,
+                    extra=via(caller),
+                )
+            )
+            raise PolicyDenied(reason)
+        entry, op = decision.entry, decision.operation
+        stored = await self._resolve_secret(entry, caller)
+        cred = await self._credential(entry, op, request.args, entry.auth, stored, caller)
+        started = time.monotonic()
+        url, headers, query = _build_request(entry, op, request.args, request.accept)
+        secret_query = _auth_query(entry, cred.secret, cred.auth)
+        _apply_auth_headers(entry, cred.secret, headers, cred.auth)
+        try:
+            response, body, cut, final_url = await self._send(
+                entry,
+                op,
+                url,
+                query,
+                secret_query,
+                headers,
+                request.body,
+                cred.signer,
+                limit=limit,
+                elsewhere=op.redirect_hosts,
+            )
+        except ApiUnavailable as gone:
+            await self._no_answer(entry, op, caller, gone, cred.not_to_come_back(), started)
+            raise
+        own = _same_origin(entry, final_url)  # the API's own answer, not another host's
+        problem = None
+        if response.is_redirect:
+            target = urlsplit(urljoin(final_url, response.headers.get("location", "")))
+            host = (target.hostname or "?").lower()
+            if not own:
+                problem = f"{urlsplit(final_url).hostname} sent this download on again, to {host}"
+            elif host not in op.redirect_hosts:
+                problem = (
+                    f"{entry.name} sent this download on to {host}, which the operation does "
+                    "not name: an approver can allow that host for it on the console"
+                )
+            else:
+                problem = (
+                    f"{entry.name} sent this download on to {host} in a way that is not "
+                    "followed: only HTTPS on the usual port is"
+                )
+        elif cut:
+            problem = f"the answer is larger than {limit:,} bytes (files.download_max_bytes)"
+        elif any(echo and echo.encode() in body for echo in cred.not_to_come_back()):
+            problem = "the answer holds the credential it was asked with"
+        if own:
+            # What the API said about itself counts as for any read: that the operation
+            # works, or that it is on its way out. Not what its fields are.
+            noted = {
+                name: _scrub(response.headers[name], cred.not_to_come_back())
+                for name in ("deprecation", "sunset")
+                if name in response.headers
+            }
+            try:
+                await self.observations.observe(entry, op, response.status_code, None, noted)
+            except Exception:  # observing must never break a call
+                log.exception("recording an observation for %s.%s failed", entry.id, op.id)
+        await self.audit.record(
+            AuditEvent(
+                event="call",
+                caller=caller.agent,
+                principal=caller.principal,
+                api=entry.id,
+                operation=op.id,
+                status_code=response.status_code,
+                bytes=len(body),
+                duration_ms=int((time.monotonic() - started) * 1000),
+                detail=problem,
+                extra={"raw": True, **via(caller)},
+            )
+        )
+        if problem is not None:
+            raise PolicyDenied(problem)
+        if response.status_code == 401 and own and not cred.made:
+            # As for any read: the credential is missing, expired or revoked, and a
+            # person is asked for a new one (the person themselves, where it is theirs).
+            if isinstance(entry.auth, OAuth2UserAuth):
+                if self.consents is not None and caller.principal:
+                    await self.consents.forget_tokens(entry.id, caller.principal)
+                raise CredentialMissing(
+                    entry, reason="the sign-in was rejected (HTTP 401)", principal=caller.principal
+                )
+            if not isinstance(entry.auth, NoAuth):
+                raise CredentialMissing(entry, reason="rejected with HTTP 401")
+        if response.status_code == 401 and own and cred.forget is not None:
+            cred.forget()  # a made token the API refused: make a new one next time
+        return Download(
+            status_code=response.status_code,
+            content_type=response.headers.get("content-type", ""),
+            data=body,
+            url=_redact(url, query, entry) if final_url == url else _bare(final_url),
+        )
+
     async def _execute(
         self, request: CallRequest, caller: Caller, auth: AuthSpec | None = None
     ) -> CallResult:
@@ -219,7 +377,7 @@ class Executor:
                     api=request.api,
                     operation=request.operation,
                     detail=decision.reason,
-                    extra=_via(caller),
+                    extra=via(caller),
                 )
             )
             raise PolicyDenied(decision.reason)
@@ -235,7 +393,7 @@ class Executor:
                     api=request.api,
                     operation=request.operation,
                     detail=limited,
-                    extra=_via(caller),
+                    extra=via(caller),
                 )
             )
             raise PolicyDenied(limited)
@@ -392,7 +550,7 @@ class Executor:
                 bytes=total_bytes,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 detail=refusal_detail,
-                extra=extra | _via(caller),
+                extra=extra | via(caller),
             )
         )
         if status_code == 401 and cred.made:
@@ -466,12 +624,15 @@ class Executor:
         caller: Caller,
         *,
         noted: Mapping[str, Any] | None = None,
+        recorded: dict[str, Any] | list[Any] | None = None,
     ) -> CallResult:
         """Send one approved write. Callers must have checked policy and approval first.
 
         The request is sent exactly once and redirects are never followed: a 307/308
         would replay the write against another URL. `noted` goes into the audit record
         of this write as it is: the approval it was made under and, for a plan, the step.
+        `recorded` is the body as it is kept, where that is not the body sent: one that
+        names the files it carries (uploads) where the request holds their bytes.
         """
         auth = entry.write_auth
         stored: str | None = None
@@ -498,7 +659,10 @@ class Executor:
         params: dict[str, ArgValue] = {**query, **_auth_query(entry, secret, cred.auth)}
         if request.idempotency_key:
             headers.setdefault("Idempotency-Key", request.idempotency_key)
-        excerpt = json.dumps(request.body, default=str)[:2000] if request.body is not None else None
+        # What is kept of the body is its beginning, and of a file it carries the name
+        # (the upload, its size and hash), not the file.
+        kept = request.body if recorded is None else recorded
+        excerpt = _excerpt(kept) if kept is not None else None
         sent: dict[str, Any] = {**(noted or {}), "args": request.args, "body_excerpt": excerpt}
         if cred.note:
             sent["credential"] = cred.note
@@ -586,7 +750,7 @@ class Executor:
                 bytes=len(body),
                 duration_ms=int((time.monotonic() - started) * 1000),
                 detail=refusal_detail,
-                extra=extra | _via(caller),
+                extra=extra | via(caller),
             )
         )
         error = refusal
@@ -722,8 +886,17 @@ class Executor:
         headers: dict[str, str],
         body: dict[str, Any] | None,
         signer: AwsSigner | None = None,
+        *,
+        limit: int | None = None,
+        elsewhere: Sequence[str] = (),
     ) -> tuple[httpx.Response, bytes, bool, str]:
-        """Send with same-origin redirects. Returns (response, body, truncated, final URL)."""
+        """Send with same-origin redirects. Returns (response, body, truncated, final URL).
+
+        `limit`: how much of the answer is read (the usual cap when not given).
+        `elsewhere`: hosts that a redirect may lead to although they are not the API's
+        own (a download the API hands over to another host): followed once, without the
+        credential."""
+        cap = self.max_response_bytes if limit is None else limit
         method = op.method
         current = url
         params: dict[str, ArgValue] = {**(query or {}), **secret_query}
@@ -758,6 +931,13 @@ class Executor:
                                 location = response.headers.get("location", "")
                                 next_target = urljoin(current, location)
                                 if not _same_origin(entry, next_target):
+                                    there = urlsplit(next_target)
+                                    if (
+                                        there.scheme == "https"
+                                        and (there.hostname or "").lower() in elsewhere
+                                        and _usual_port(there)
+                                    ):
+                                        return await self._fetch_elsewhere(entry, next_target, cap)
                                     # Do not follow (and do not leak credentials) off-origin.
                                     return response, b"", False, current
                                 current = next_target
@@ -765,7 +945,7 @@ class Executor:
                                 if response.status_code in (301, 302, 303):
                                     method, body = "GET", None
                                 continue
-                            payload, cut = await _read_capped(response, self.max_response_bytes)
+                            payload, cut = await _read_capped(response, cap)
                             return response, payload, cut, current
                         finally:
                             await response.aclose()
@@ -775,6 +955,41 @@ class Executor:
                 if client is not self.client:
                     await client.aclose()
         raise PolicyDenied(f"too many redirects calling {entry.id!r}")
+
+    async def _fetch_elsewhere(
+        self, entry: ApiEntry, url: str, cap: int
+    ) -> tuple[httpx.Response, bytes, bool, str]:
+        """Fetch what the API handed over to another host that its entry names. Nothing
+        of the API's goes along: no credential and no header of the call. The address has
+        to be a public one, also for a reviewed entry (only where private networks are
+        allowed altogether, on a laptop, is it not looked at). Not followed any further."""
+        headers = {"User-Agent": USER_AGENT}
+        target, extensions, client = url, None, self.client
+        if not self.net.allow_private:
+            try:
+                pinned = await pin(url, self.net)
+            except BlockedAddress as exc:
+                raise PolicyDenied(
+                    f"{entry.id!r} sent the request on to an address that is refused: {exc}"
+                ) from exc
+            target, extensions = pinned.url, pinned.extensions
+            headers["Host"] = pinned.host_header
+            client = self._pinned_client_factory()
+        try:
+            request = client.build_request("GET", target, headers=headers, extensions=extensions)
+            try:
+                async with asyncio.timeout(self.deadline_seconds):
+                    response = await client.send(request, stream=True)
+                    try:
+                        payload, cut = await _read_capped(response, cap)
+                        return response, payload, cut, url
+                    finally:
+                        await response.aclose()
+            except (httpx.HTTPError, TimeoutError) as exc:
+                raise _unavailable(entry, exc, write=False) from None
+        finally:
+            if client is not self.client:
+                await client.aclose()
 
     async def _no_answer(
         self,
@@ -809,7 +1024,7 @@ class Executor:
                 operation=op.id,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 detail=f"no answer: {gone.reason}",
-                extra=extra | _via(caller),
+                extra=extra | via(caller),
             )
         )
 
@@ -1322,7 +1537,7 @@ def _int(value: Any, default: int = 0) -> int:
         return default
 
 
-def _via(caller: Caller) -> dict[str, Any]:
+def via(caller: Caller) -> dict[str, Any]:
     """For the audit record: the Agent Substrate actor (one agent session) behind a
     call, when the agent was identified by its actor token, and who its platform says
     it is working for, when it says so (a claim, recorded as one)."""
@@ -1344,6 +1559,33 @@ def _merge_pages(pages: list[Any], items_path: str | None) -> Any:
         if isinstance(items, list):
             merged.extend(cast(list[Any], items))
     return set_path(pages[-1], items_path, merged)
+
+
+def _excerpt(body: Any, limit: int = 2000) -> str:
+    """The beginning of a body as JSON, for the record, without writing out a body of
+    megabytes to keep two thousand characters of it."""
+    out: list[str] = []
+    size = 0
+    for piece in json.JSONEncoder(default=str).iterencode(body):
+        out.append(piece)
+        size += len(piece)
+        if size >= limit:
+            break
+    return "".join(out)[:limit]
+
+
+def _usual_port(url: SplitResult) -> bool:
+    try:
+        return url.port in (None, 443)
+    except ValueError:  # not a number
+        return False
+
+
+def _bare(url: str) -> str:
+    """Where an answer came from after a redirect, as it may be told: the host and the
+    path. A redirect's query is often what lets its holder in (a signed link)."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.hostname or ''}{parts.path}"
 
 
 def _redact(url: str, query: dict[str, ArgValue], entry: ApiEntry) -> str:

@@ -17,6 +17,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     Integer,
+    LargeBinary,
     MetaData,
     String,
     Table,
@@ -53,6 +54,25 @@ rate_limits = Table(
     Column("window", Integer, nullable=False),
     Column("count", Integer, nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+
+def _aware(moment: datetime) -> datetime:
+    """A time as the database gave it back: SQLite drops the zone it was stored with."""
+    return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
+
+
+# What code uploaded for a write to carry (`librarian.uploads`). The bytes are kept
+# here so that every replica can send them; they go when their time is over.
+uploads = Table(
+    "librarian_uploads",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column("agent", String(200), nullable=False, index=True),
+    Column("meta", Text, nullable=False),
+    Column("size", Integer, nullable=False),
+    Column("data", LargeBinary, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
 
 audit_events = Table(
@@ -191,6 +211,62 @@ class StateStore:
         async with self.engine.connect() as conn:
             rows = (await conn.execute(query)).scalars().all()
         return [CredentialRequest.model_validate_json(row) for row in rows]
+
+    # -- uploads ------------------------------------------------------------------
+
+    async def save_upload(
+        self, upload_id: str, agent: str, meta: str, data: bytes, expires_at: datetime
+    ) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                insert(uploads).values(
+                    id=upload_id,
+                    agent=agent,
+                    meta=meta,
+                    size=len(data),
+                    data=data,
+                    expires_at=expires_at,
+                )
+            )
+
+    async def upload_meta(self, upload_id: str) -> tuple[str, datetime] | None:
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(uploads.c.meta, uploads.c.expires_at).where(uploads.c.id == upload_id)
+                )
+            ).first()
+        return None if row is None else (row[0], _aware(row[1]))
+
+    async def upload_data(self, upload_id: str) -> bytes | None:
+        async with self.engine.connect() as conn:
+            result = await conn.execute(select(uploads.c.data).where(uploads.c.id == upload_id))
+            data = result.scalar_one_or_none()
+        return None if data is None else bytes(data)
+
+    async def keep_upload_until(self, upload_id: str, expires_at: datetime) -> None:
+        """Keep an upload at least this long (never shorter than it already is kept)."""
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                update(uploads)
+                .where(uploads.c.id == upload_id)
+                .where(uploads.c.expires_at < expires_at)
+                .values(expires_at=expires_at)
+            )
+
+    async def uploaded_bytes(self, agent: str, now: datetime) -> int:
+        async with self.engine.connect() as conn:
+            result = await conn.execute(
+                select(func.coalesce(func.sum(uploads.c.size), 0))
+                .where(uploads.c.agent == agent)
+                .where(uploads.c.expires_at > now)
+            )
+            return int(result.scalar_one())
+
+    async def drop_uploads(self, before: datetime) -> int:
+        async with self.engine.begin() as conn:
+            result = await conn.execute(delete(uploads).where(uploads.c.expires_at <= before))
+            return result.rowcount or 0
 
     # -- generic documents (write approvals, grants) ---------------------------------
 

@@ -75,6 +75,7 @@ from librarian.console import (
 )
 from librarian.credentials import CredentialRequest
 from librarian.executor import PolicyDenied
+from librarian.files import FILES_PREFIX, file_routes
 from librarian.mcp_server import build_mcp
 from librarian.oauth import ConsentRequest
 from librarian.principals import Issuer, PrincipalError, PrincipalVerifier
@@ -558,7 +559,8 @@ class CallerAuthMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         is_a2a = path == RPC_PATH and request.method == "POST"
         is_mcp = path == MCP_PATH or path.startswith(MCP_PATH + "/")
-        if not (is_a2a or is_mcp):
+        is_files = path.startswith(FILES_PREFIX)  # plain HTTP for code beside the agent
+        if not (is_a2a or is_mcp or is_files):
             return await call_next(request)
         if not self.keys and self.actors is None:
             caller = Caller(agent="anonymous", authenticated=False)
@@ -632,6 +634,7 @@ def create_pages_app(librarian: Librarian) -> Starlette:
                 librarian.settings.approvers,
                 librarian.as_form,
                 librarian.compared,
+                librarian.uploads.content,
             ),
             *console_routes(librarian),
             *review_routes(librarian),
@@ -686,6 +689,7 @@ def create_app(
             # method names and params even for 1.0 agents; accept both.
             enable_v0_3_compat=True,
         ),
+        *file_routes(librarian),
         Route("/healthz", healthz, methods=["GET"]),
     ]
     mcp = build_mcp(librarian) if librarian.settings.mcp_enabled else None
@@ -717,6 +721,7 @@ def create_app(
                 librarian.settings.approvers,
                 librarian.as_form,
                 librarian.compared,
+                librarian.uploads.content,
             ),
             *console_routes(librarian),
             *review_routes(librarian),
@@ -826,6 +831,7 @@ async def _sweep_forever(librarian: Librarian) -> None:
             try:
                 await librarian.broker.sweep()
                 await librarian.enablement.sweep()
+                await librarian.uploads.sweep()
                 await librarian.reviews.refresh()
                 await librarian.approvals.close_interrupted()
             except Exception:

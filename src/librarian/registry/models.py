@@ -254,6 +254,7 @@ class Comparison(StrictModel):
           key: path
           size: content
           size_now: size
+          gone: sha
     """
 
     # A read operation of this API. Only ever sent as a read, when the page is opened.
@@ -274,6 +275,11 @@ class Comparison(StrictModel):
     )
     # In a thing of the answer: its size now in bytes (a number), or a text to measure.
     size_now: str = Field(pattern=_FIELD_PATH, max_length=200)
+    # In a thing of the write: a field that is there and null when the write takes the
+    # thing away (a file a tree no longer has: its `sha`). The page then says "removed".
+    gone: str | None = Field(
+        default=None, pattern=_FIELD_PATH, max_length=200, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _lists_have_a_key(self) -> Comparison:
@@ -318,6 +324,13 @@ class Operation(StrictModel):
     # write puts there. Omitted from dumps when unset, so entries written here still
     # load on versions that do not have it.
     compare: Comparison | None = Field(default=None, exclude_if=lambda value: value is None)
+    # For a read whose answer is a download: the other hosts the API may send the
+    # request on to (GitHub answers a repository's archive with a redirect to
+    # codeload.github.com). Such a redirect is followed once, over HTTPS, without the
+    # credential, and only by `/v1/raw`. A person's setting; omitted when empty.
+    redirect_hosts: list[str] = Field(
+        default_factory=list[str], max_length=5, exclude_if=lambda value: not value
+    )
     origin: Origin = Origin.MANUAL
     # For docs-learned operations: the verbatim passage that describes it, and where.
     evidence: str | None = Field(default=None, max_length=1000)
@@ -332,6 +345,14 @@ class Operation(StrictModel):
     suspended: str | None = Field(default=None, max_length=500)
     # Shown to callers with every result (e.g. "the spec no longer lists this").
     warning: str | None = Field(default=None, max_length=500)
+
+    @field_validator("redirect_hosts")
+    @classmethod
+    def _host_names(cls, hosts: list[str]) -> list[str]:
+        for host in hosts:
+            if not re.fullmatch(r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?", host) or "." not in host:
+                raise ValueError(f"{host!r} is not a host name (write it as codeload.github.com)")
+        return hosts
 
     @field_validator("id")
     @classmethod

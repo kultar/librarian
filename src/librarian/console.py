@@ -324,6 +324,8 @@ EVENT_LABELS = {
     "proposal_merge_failed": "Merge refused",
     "operation_access_set": "Operation decided",
     "compare_set": "Comparison set",
+    "redirect_hosts_set": "Download hosts set",
+    "upload": "Upload",
     "auth_set": "Authentication set",
     "person_disconnected": "Signed out",
     "signins_checked": "Sign-ins checked",
@@ -991,7 +993,8 @@ items: tree
 now: tree
 key: path
 size: content
-size_now: size"""
+size_now: size
+gone: sha"""
 
 
 def _compare_from(text: str) -> Comparison:
@@ -1054,8 +1057,46 @@ builds on.</p>
 <button>Save</button></div></form>{remove}"""
 
 
+def _redirect_link(entry: ApiEntry, op: Operation) -> str:
+    """Under a read: where a download of it may come from, and where to change that."""
+    said = (
+        f"a download may come from <code>{e(', '.join(op.redirect_hosts))}</code>"
+        if op.redirect_hosts
+        else "where a download may come from"
+    )
+    return f"<br><a class=muted href='/apis/{e(entry.id)}/redirects/{e(op.id)}'>{said}</a>"
+
+
+def _redirects_page(
+    entry: ApiEntry, op: Operation, token: str, typed: str | None = None, error: str | None = None
+) -> str:
+    """The form that names the other hosts a read's download may be sent on to."""
+    err = f"<p class=err>{e(error)}</p>" if error else ""
+    current = typed if typed is not None else " ".join(op.redirect_hosts)
+    return f"""<p class=crumbs><a href='/apis'>APIs</a> /
+<a href='/apis/{e(entry.id)}'>{e(entry.name)}</a> / {e(op.id)}</p>
+<div class=pagehead><h1>Where a download of {e(op.id)} may come from</h1></div>
+<p class=lede>{e(op.method)} <code>{e(op.path)}</code>. Some APIs answer a download with a
+redirect to another host: GitHub sends a repository's archive on to
+<code>codeload.github.com</code>. librarian follows a redirect only within {e(entry.host)},
+so such a download is refused until the other host is named here.</p>{err}
+<form method=post><input type=hidden name=t value='{e(token)}'>
+<div class=card><h2>Hosts</h2>
+<p class=muted>Host names, separated by spaces; empty for none. A redirect to one of them is
+followed once, over HTTPS, without the credential, and only for a download by code
+(<code>/v1/raw</code>): a model is never handed what comes from there.</p>
+<label>Hosts <input name=hosts value='{e(current)}' placeholder='codeload.github.com'
+maxlength=600></label>
+<button>Save</button></div></form>"""
+
+
 def _op_table(
-    librarian: Librarian, entry: ApiEntry, ops: list[Operation], token: str, origins: bool
+    librarian: Librarian,
+    entry: ApiEntry,
+    ops: list[Operation],
+    token: str,
+    origins: bool,
+    searched: bool = False,
 ) -> str:
     rows = "".join(
         f"<tr><td>{_method(op)}</td>"
@@ -1063,6 +1104,11 @@ def _op_table(
         + (f"<br><span class=muted>{e(op.summary[:120])}</span>" if op.summary else "")
         + (f"<br><span class=muted>{e(_body_line(op.body))}</span>" if op.body else "")
         + (_compare_link(entry, op) if op.access is Access.WRITE else "")
+        + (
+            _redirect_link(entry, op)
+            if op.access is Access.READ and (searched or op.redirect_hosts)
+            else ""
+        )
         + f"</td><td><code>{e(op.path)}</code></td><td>{_access(op)}</td>"
         + (f"<td>{e(op.origin.value)}</td>" if origins else "")
         + f"<td>{_op_flags(librarian, entry, op, token)}</td></tr>"
@@ -1103,7 +1149,7 @@ def _operations(librarian: Librarian, entry: ApiEntry, token: str, query: str) -
         ]
         parts.append(f"<p class=muted>{_n(len(matches), 'match', 'matches')} for {e(query)!r}.</p>")
         if matches:
-            parts.append(_op_table(librarian, entry, matches, token, origins))
+            parts.append(_op_table(librarian, entry, matches, token, origins, searched=True))
         return "".join(parts)
     attention = [op for op in ops if _needs_attention(librarian, entry, op)]
     if attention and len(ops) > GROUP_THRESHOLD:
@@ -1616,6 +1662,35 @@ def console_routes(librarian: Librarian) -> list[Route]:
             f"{done} {_applied_text(applied)} <a href='/apis/{e(entry.id)}'>The API</a>.",
         )
 
+    async def redirects(request: Request) -> Response:
+        """The form that names where a read's download may come from, and what it does."""
+        identity, denied = await guard(request)
+        if denied is not None or identity is None:
+            return denied or notice("bad", "Error", "Something went wrong.", 400)
+        await librarian.registry.refresh_stored()
+        entry = librarian.registry.get(request.path_params["api_id"])
+        op = entry.operation(request.path_params["op_id"]) if entry is not None else None
+        if entry is None or op is None or op.access is not Access.READ:
+            return notice("bad", "Not found", "There is no such read.", 404)
+        token = token_for(identity)
+        title = f"Downloads: {op.id}"
+        if request.method == "GET":
+            return page(title, _redirects_page(entry, op, token), kind="console", active="apis")
+        form: Any = await request.form()
+        typed = str(form.get("hosts", ""))
+        try:
+            _, applied = await librarian.set_redirect_hosts(
+                entry.id, op.id, typed.replace(",", " ").split(), identity
+            )
+        except (LibrarianError, RegistryError) as exc:
+            body = _redirects_page(entry, op, token, typed, str(exc))
+            return page(title, body, status=400, kind="console", active="apis")
+        return notice(
+            "ok",
+            "Saved",
+            f"{_applied_text(applied)} <a href='/apis/{e(entry.id)}'>The API</a>.",
+        )
+
     async def people(request: Request) -> Response:
         identity, denied = await guard(request)
         if denied is not None or identity is None:
@@ -2010,6 +2085,7 @@ def console_routes(librarian: Librarian) -> list[Route]:
         Route("/grants", grants, methods=["GET"]),
         Route("/grants/new", grant_ahead, methods=["GET", "POST"]),
         Route("/apis/{api_id}/compare/{op_id}", compare, methods=["GET", "POST"]),
+        Route("/apis/{api_id}/redirects/{op_id}", redirects, methods=["GET", "POST"]),
         Route("/people", people, methods=["GET"]),
         Route("/me", me, methods=["GET"]),
         Route("/activity", activity, methods=["GET"]),

@@ -216,6 +216,7 @@ operations:
       key: path                    # the field that names a thing in both lists
       size: content                # in a thing of the write: the text whose size counts
       size_now: size               # in a thing of the answer: its size in bytes, or a text
+      gone: sha                    # in a thing of the write: null when the write removes it
       # encoding: base64           # where the write carries the text base64-encoded
 ```
 
@@ -225,6 +226,12 @@ The approver then sees, under that write:
 |---|---|---|
 | `src/billing.py` | 61,204 B | 15 B, 1 line |
 | `docs/NEW.md` | not there | 8 B, 2 lines |
+| `docs/old.md` | 350 B | removed |
+| `logo.png` | 4,096 B | its content is not in this request |
+
+The last row is a thing the write names by something else than its content (a file by the
+id of a blob made in an earlier step): its size is with that step. `gone` is optional;
+without it a removal reads like that last row.
 
 Leave `items`, `now` and `key` out to compare one thing with one (the write's body with the
 read's answer). On the console it is set on the API's page, under the write: *what approvers
@@ -237,6 +244,28 @@ sent, whatever the entry says. The agent that asked for the write is not shown t
 Nothing is compared, and the page says why, when a value the read needs comes from an earlier
 step of a plan, when the API refuses the read or takes longer than eight seconds, or when the
 answer is larger than `max_response_bytes` (2 MB: about ten thousand files of a GitHub tree).
+
+### A download from another host: `redirect_hosts`
+
+librarian follows a redirect only within the API's own host. Some APIs answer a download
+with a redirect elsewhere: GitHub sends a repository's archive on to `codeload.github.com`.
+A read can name the hosts that may happen with:
+
+```yaml
+operations:
+  - id: repos_download-tarball-archive
+    method: GET
+    path: /repos/{owner}/{repo}/tarball/{ref}
+    access: read
+    redirect_hosts: [codeload.github.com]
+```
+
+It only matters for a download by code (`POST /v1/raw`): there such a redirect is followed
+once, over HTTPS, without the credential and to a public address, and the bytes are passed
+on. A tool call (`execute`) is never sent on to another host, named or not, and without the
+name a raw download is refused with the host it was sent on to. On the console it is set
+from the API's page: search its operations for the read, then *where a download may come
+from*. It is a person's setting, kept when the entry is updated.
 
 ## Pagination
 

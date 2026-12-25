@@ -64,11 +64,21 @@ and that a refusal is a decision and not an obstacle. Copy
 the folder to where your harness looks for skills. It is also in librarian's image, at
 `/skills/librarian`, for platforms that take skills from an image (kagent: below).
 
+Beside `SKILL.md` the folder has shell scripts for an agent that has a sandbox: they move
+files between the sandbox and an API without the model typing them
+([Files, for code beside an agent](../README.md#files-for-code-beside-an-agent)). They need
+`LIBRARIAN_URL` in the sandbox's environment (librarian's address, without `/mcp`), and
+`LIBRARIAN_KEY` where agents have keys.
+
 ## LiteLLM (agent gateway)
 
 librarian works behind LiteLLM both as an **MCP server** and as an **A2A agent**, tested end to
 end against LiteLLM v1.104.2 (`tests/integration/litellm`) and in a real deployment on v1.101.0
-and v1.105.0.
+and v1.105.0. LiteLLM passes on tool calls and A2A messages, nothing else. Code in an agent's
+sandbox reaches [the plain HTTP routes for files](../README.md#files-for-code-beside-an-agent)
+only at librarian's own address, with a caller key of its own, and is then that caller, not
+the gateway's: what it uploads can be named by a plan the code sends itself (`/v1/plan`),
+and not by a tool call that arrives through LiteLLM as the gateway's caller.
 
 ```yaml
 # LiteLLM config.yaml
@@ -294,6 +304,11 @@ project has tested those policies in the standalone configuration above, not on 
 - **Who the caller is.** With keys passed through, the audit names each agent. With the
   gateway signing people in, every call is by the caller `agentgateway`, for a named and
   verified person: give that caller the APIs people may use.
+- **Files for code in a sandbox** ([the plain HTTP routes](../README.md#files-for-code-beside-an-agent))
+  are on the route of everything that is not `/mcp`, and need nothing of their own in the
+  gateway's config. Its limits for an MCP answer do not apply to them: an upload of 3 MB and
+  a raw download of 1.2 MB pass, with the agent's key or, where the gateway signs people
+  in, with the person's token (the stack's tests do both).
 
 ## Agent Substrate and kagent
 
@@ -339,6 +354,7 @@ behind this section:
 |---|---|---|
 | With every commit | The token checks (issuer, signature, audience, an actor and not a worker), the lookup of the Agent, the rules, the refusals with their reasons, and a write that waits for its owner: against a stand-in for the cluster's issuer and for kagent's controller ([`tests/test_actors.py`](../tests/test_actors.py)). What the chart renders, and that the files of the example fit each other | Each change |
 | By hand: [the ten-minute path](../examples/kagent) | From an empty kind cluster: the chart's `RemoteMCPServer` accepted, an Agent with the tools and the skill ready, a read, a write approved on its page while the agent waits, a write approved after the agent stopped waiting, a grant used from a second conversation, a plan approved with *allow similar plans* and kept to its record, plans made at once under a grant given ahead of time, and a plan waiting again after the revoke | 2026-12-10, with librarian 0.25.0 as published, kagent 1.0.1, Agent Substrate 1.0.0, on Kubernetes 1.37.0 (kind 0.33); a source file read from GitHub as text (`accept`) on 2026-12-01 with 0.24.0; on 2026-11-17 with 0.23.1 on 1.35.0 with its feature gates |
+| By hand: files from a sandbox | The skill's scripts in the sandbox of the ten-minute path's Agent (kagent's default harness): fetched through `/v1/raw`, a text file and a file of random bytes uploaded and their hashes compared with librarian's record, a 3 MB file, a download, a refused download told with its reason, a plan sent by code, and a write by the agent's own tool call that names an upload, read and approved on its page and answered by the API with the file's text. Without the `Authorization` header: HTTP 401 | 2026-12-11, with the working tree before the release that has the routes, kagent 1.0.1, Agent Substrate 1.0.0, on Kubernetes 1.37.0 (kind 0.33). The two scripts for a GitHub repository were not run there: they ran against GitHub itself from this machine's shell and from an Alpine container (busybox 1.38), with a plan that was never approved |
 | By hand: [the longer run](../tests/integration/substrate) | Learning an API, a grant used from a second session, a plan approved once and waited for, an agent with only some of the tools, kagent's own approval in front of librarian's, the Claude-based harness (`claude-default`), and the refusals (no rule, a token for another audience) | In parts on 2026-11-16 and 17, on the versions from 0.20.0 to 0.22.0, on Kubernetes 1.35.0. Not repeated in full since |
 
 Not run on a cluster at all:
@@ -562,6 +578,18 @@ Agents with their own key (`callers`) keep working beside this.
   librarian's chart relies on the same trust-bundle projection to verify the issuer.
 - **Only HTTP leaves a sandbox** (no WebSocket, no raw TCP). librarian's MCP endpoint is
   stateless Streamable HTTP with JSON responses, so nothing else is needed.
+- **Code in the sandbox is the same agent.** A script there reaches librarian's plain HTTP
+  routes ([files for code beside an agent](../README.md#files-for-code-beside-an-agent))
+  at the address the tools use, without `/mcp`, and is recorded as the Agent with its
+  session, like a tool call. Its request has to carry an `Authorization` header with any
+  value: the gateway replaces a header that is there with the actor's token and passes a
+  request without one on unsigned (librarian then answers 401). The skill's scripts send
+  it. kagent's default harness has what they need (busybox 1.37 on Alpine 3.24: `wget`,
+  `tar`, `base64`, `sha256sum`, `awk`), and keeps files in `/data/workspace` between an
+  agent's turns, not in `/tmp`. Nothing in the sandbox says where librarian is: give the
+  agent the address for `LIBRARIAN_URL` in its instructions
+  (`http://librarian.librarian.svc.cluster.local:8080`), or in the sandbox's environment
+  where your harness lets you set one.
 
 ## Verified principals
 

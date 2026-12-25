@@ -110,6 +110,17 @@ def test_each_thing_the_write_carries_gets_its_size_now_and_after() -> None:
             Row("kept.bin", now=4096, after=None),  # its text is not in this request
         ],
     )
+    # A thing the write takes away is said to be that, where the entry says how to tell:
+    # a file a tree no longer has is written with its id null.
+    takes = Comparison.model_validate({**TREE, "gone": "sha"})
+    files = [*FILES, {"path": "untouched.txt", "sha": None}, {"path": "docs/NEW.md", "mode": "x"}]
+    found = rows(takes, {"base": "ba5e", "tree": files}, THERE)
+    assert found.rows[2] == Row("kept.bin", now=4096, after=None)  # an id, not null: kept
+    assert found.rows[3] == Row("untouched.txt", now=7, after=None, gone=True)
+    assert found.rows[4] == Row("docs/NEW.md", now=None, after=None)  # no id at all: not said
+    # Without the entry saying so nothing is taken for a removal.
+    assert not any(row.gone for row in rows(COMPARE, {"tree": files}, THERE).rows)
+    assert "gone" not in COMPARE.model_dump(mode="json") and takes.gone == "sha"
     # Many things: the first of them, and how many more there are.
     many = [{"path": f"f{n}", "content": "x"} for n in range(MAX_ROWS + 3)]
     cut = rows(COMPARE, {"tree": many}, THERE)
@@ -242,7 +253,8 @@ async def test_the_approver_sees_what_a_step_replaces(
     for row in (
         "<tr><td><code>src/billing.py</code></td><td>61,204 B</td><td>15 B, 1 line</td></tr>",
         "<tr><td><code>docs/NEW.md</code></td><td>not there</td><td>8 B, 2 lines</td></tr>",
-        "<tr><td><code>kept.bin</code></td><td>4,096 B</td><td>not in this request</td></tr>",
+        "<tr><td><code>kept.bin</code></td><td>4,096 B</td>"
+        "<td>its content is not in this request</td></tr>",
     ):
         assert row in page
     assert page.count("What is there now") == 1  # under the step that has it, not the other

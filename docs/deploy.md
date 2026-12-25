@@ -53,7 +53,7 @@ out to; the only thing that connects *in* is approvers' browsers.
 
 | From | To | Notes |
 |---|---|---|
-| Agents, LiteLLM | `librarian.librarian.svc:8080` (A2A at `/`, MCP at `/mcp`) | Inside the cluster. For agents elsewhere, `ingress.a2a` on an internal address, or a route on your [agentgateway](integrations.md#agentgateway) (`agentgateway.enabled`). |
+| Agents, LiteLLM | `librarian.librarian.svc:8080` (A2A at `/`, MCP at `/mcp`, files for code in an agent's sandbox at `/v1/`) | Inside the cluster. For agents elsewhere, `ingress.a2a` on an internal address, or a route on your [agentgateway](integrations.md#agentgateway) (`agentgateway.enabled`). A proxy in front has to let an upload through: up to `files.upload_max_bytes` and a third more (nginx takes 1 MB unless told otherwise). |
 | Approvers' browsers | the approval pages (`ingress.pages`, at `publicUrl`) | Only approvers need to reach them: an **internal** address on your VPN or office network is enough. |
 
 Nothing else connects in. Slack only shows a link (no webhooks or interactive buttons), the
@@ -531,6 +531,10 @@ and a person is asked to sign in once per API, also when two replicas are asked 
 moment (an agent's two calls, sent side by side). Whichever replica the answer reaches, every
 task that waited carries on within a couple of seconds.
 
+Files that code uploads (`/v1/uploads`) are in the database too: an upload made through one
+replica is named, shown to the approver and sent through any other. Each replica holds its
+own raw downloads (`/v1/raw`) in memory while it passes them on, two at a time.
+
 ## Running it
 
 - **Upgrades**: bump `image.tag`, then `helm upgrade librarian oci://ghcr.io/kultar/charts/librarian
@@ -552,6 +556,14 @@ task that waited carries on within a couple of seconds.
   active again: until 0.24.1 a replica that used a grant after it was revoked put it back.
   Revoke it again; it now holds on every replica
   ([troubleshooting](troubleshooting.md#sign-in-and-approvals)).
+- **Files for code in a sandbox** ([what they are](../README.md#files-for-code-beside-an-agent))
+  are on from the start, with limits you may want to look at once. Memory: a replica holds
+  two raw downloads at a time, each about twice its size while it arrives, so
+  `files.download_max_bytes: 50000000` can take 200 MB for a moment; give the pod that room
+  or lower the setting. The database: an agent may have `files.upload_kept_bytes` (200 MB)
+  of uploads kept; they go after `files.upload_keep_minutes`, or when the write that names
+  them can no longer be approved. `0` for `files.upload_max_bytes` or
+  `files.download_max_bytes` switches either off.
 - **Turning things on later**: writes per agent (`write_apis`; the operations themselves are
   enabled from the Slack card or the console when an agent first asks), standing grants
   (`config.writes.grants`; approvers also create them from the approval page of a write or a

@@ -30,6 +30,7 @@ class Row:
     now: int | None  # bytes; None: not there now
     after: int | None  # bytes; None: this request does not say (it comes from elsewhere)
     lines: int | None = None  # of the text the write carries, where it is text
+    gone: bool = False  # the write takes it away
 
 
 @dataclass
@@ -49,6 +50,19 @@ def _at(node: Any, path: str) -> Any:
             return None
         node = cast(dict[str, Any], node).get(part)
     return node
+
+
+def _null_at(node: Any, path: str) -> bool:
+    """Whether the field at a dotted path is there and null."""
+    *above, last = path.split(".")
+    for part in above:
+        if not isinstance(node, dict):
+            return False
+        node = cast(dict[str, Any], node).get(part)
+    if not isinstance(node, dict):
+        return False
+    fields = cast(dict[str, Any], node)
+    return last in fields and fields[last] is None
 
 
 def read_args(compare: Comparison, args: dict[str, Any], body: Any) -> dict[str, Any] | str:
@@ -86,6 +100,13 @@ def _size(value: Any, encoding: str = "text") -> tuple[int | None, int | None]:
         return None, None
     if isinstance(value, int | float):
         return int(value), None
+    if isinstance(value, dict):
+        # An upload the write names (`librarian.uploads`): bound, it says its own size.
+        named = cast(dict[str, Any], value)
+        size, lines = named.get("bytes"), named.get("lines")
+        if "$upload" in named and isinstance(size, int):
+            return size, lines if isinstance(lines, int) else None
+        return None, None
     if not isinstance(value, str):
         return None, None
     if encoding == "base64":
@@ -125,5 +146,6 @@ def rows(compare: Comparison, body: Any, answer: Any) -> Compared:
             current = by_name.get(name)
         now, _ = _size(_at(current, compare.size_now)) if current is not None else (None, None)
         after, lines = _size(_at(thing, compare.size), compare.encoding)
-        result.rows.append(Row(name=name, now=now, after=after, lines=lines))
+        gone = compare.gone is not None and _null_at(thing, compare.gone)
+        result.rows.append(Row(name=name, now=now, after=after, lines=lines, gone=gone))
     return result

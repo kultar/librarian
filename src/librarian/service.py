@@ -75,7 +75,7 @@ from librarian.docs import (
 from librarian.drift import Change, diff, only_bodies, proposed_update, told, worst
 from librarian.enablement import EnableState, EnableWriteBroker, EnableWriteRequest
 from librarian.errors import ApiUnavailable, LibrarianError
-from librarian.executor import CredentialMissing, Executor, PolicyDenied, api_said
+from librarian.executor import CredentialMissing, Download, Executor, PolicyDenied, api_said
 from librarian.finddocs import (
     SearchDidNotRun,
     Searcher,
@@ -134,6 +134,7 @@ from librarian.secrets import (
 )
 from librarian.shaping import get_path
 from librarian.state import StateStore, make_engine
+from librarian.uploads import UploadError, Uploads
 
 log = logging.getLogger(__name__)
 
@@ -462,6 +463,13 @@ class Librarian:
         )
         self.executor.consents = self.consents
         self.executor.require_verified_principal = settings.principals.mode != "off"
+        files = settings.files
+        self.uploads = Uploads(
+            self.state,
+            max_bytes=files.upload_max_bytes,
+            keep=timedelta(minutes=files.upload_keep_minutes),
+            kept_bytes=files.upload_kept_bytes,
+        )
         self.reviews = ReviewBroker(
             self.notifier,
             self.audit,
@@ -616,6 +624,22 @@ class Librarian:
             return await self.executor.execute(request, caller)
         except CredentialMissing as exc:
             raise LibrarianError(f"credential for {exc.entry.id!r} still not usable") from exc
+
+    async def download(self, request: CallRequest, caller: Caller) -> Download:
+        """Run one read for code that keeps the answer in a file: the API's bytes as
+        they came (`/v1/raw`). If a credential is missing, a person is asked and the
+        caller is told to come back, as over MCP."""
+        limit = self.settings.files.download_max_bytes
+        if limit <= 0:
+            raise LibrarianError("raw downloads are switched off here (files.download_max_bytes)")
+        try:
+            return await self.executor.download(request, caller, limit)
+        except CredentialMissing as missing:
+            if missing.principal:
+                consent = await self.consents.open(missing.entry, caller, missing.reason)
+                raise ConsentPending(consent) from missing
+            pending = await self.broker.open(missing.entry, caller, missing.reason)
+            raise CredentialPending(pending) from missing
 
     async def fetch(
         self,
@@ -861,6 +885,9 @@ class Librarian:
             steps.append(
                 PlannedStep(**step.model_dump(), method=op.method, path=op.path, summary=op.summary)
             )
+        until = self._named_until()
+        for step in steps:
+            step.body = await self.uploads.bind(step.body, caller, until)
         if to_enable:
             # Operations nobody has enabled yet: ask for all of them at once.
             first_entry, first_op, reason = to_enable[0]
@@ -906,6 +933,9 @@ class Librarian:
         )
         if problem is not None:
             raise PolicyDenied(problem)
+        until = self._waiting_until()
+        for step in steps:
+            await self.uploads.hold(step.body, until)
         return await self.approvals.open_plan(
             entry, steps, plan, caller, rememberable=all(op.rememberable for op in ops)
         )
@@ -1210,12 +1240,28 @@ class Librarian:
             if withdrawn:
                 raise _StepNotMade(f"is no longer allowed without asking: {withdrawn}.")
         try:
+            # The files the plan itself names go in first, and what earlier steps
+            # answered after them: an answer that is written like a reference to an
+            # upload is then sent on as the words it is, and never opens a file.
+            carried = await self.uploads.fill(step.body)
+            sent = request
+            if carried is not step.body:
+                sent = resolve(
+                    step.model_copy(update={"body": carried}),
+                    approval.api,
+                    answers,
+                    step_key(approval.request.idempotency_key, step.id),
+                )
+        except (UploadError, PlanError) as exc:
+            raise _StepNotMade(f"could not be prepared: {exc}.") from None
+        try:
             return await self.executor.execute_write(
                 decision.entry,
                 decision.operation,
-                request,
+                sent,
                 caller,
                 noted={"approval": approval.id, "step": step.id},
+                recorded=request.body,
             )
         except ApiUnavailable as gone:
             reached = (
@@ -1344,6 +1390,29 @@ class Librarian:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
+    def _named_until(self) -> datetime:
+        """How long an upload is kept once a write names it: as long again as a new one.
+        That is enough for a write nobody has to be asked about, and does not let the
+        uploads of an agent that writes all day under a grant pile up for a day."""
+        return datetime.now(UTC) + self.uploads.keep
+
+    def _waiting_until(self) -> datetime:
+        """How long the uploads of a write that waits for a person are kept: for as long
+        as it may still be approved, and a little longer for it to be sent."""
+        hours = self.settings.writes.approval_expire_hours
+        return datetime.now(UTC) + timedelta(hours=hours, minutes=10)
+
+    async def _bound(self, request: WriteRequest, caller: Caller) -> WriteRequest:
+        """The write with the uploads its body names checked and completed with their
+        size and hash (`uploads.bind`): what is shown, approved and kept."""
+        body = await self.uploads.bind(request.body, caller, self._named_until())
+        return request if body is request.body else request.model_copy(update={"body": body})
+
+    async def _filled(self, request: WriteRequest) -> WriteRequest:
+        """The write as it goes out: each upload its body names replaced by its bytes."""
+        body = await self.uploads.fill(request.body)
+        return request if body is request.body else request.model_copy(update={"body": body})
+
     async def _start_write(
         self, request: WriteRequest, caller: Caller
     ) -> WriteOutcome | WriteApproval:
@@ -1388,9 +1457,12 @@ class Librarian:
             telemetry.write_requests.add(1, {"librarian.api": request.api, "outcome": "denied"})
             raise PolicyDenied(limited)
 
+        request = await self._bound(request, caller)
         grant = await self.approvals.take_grant(request, caller, rememberable=bool(op.rememberable))
         if grant is not None:
-            result = await self.executor.execute_write(entry, op, request, caller)
+            result = await self.executor.execute_write(
+                entry, op, await self._filled(request), caller, recorded=request.body
+            )
             telemetry.write_requests.add(1, {"librarian.api": entry.id, "outcome": "granted"})
             notice = WriteApproval(
                 fingerprint=request.fingerprint(caller),
@@ -1439,7 +1511,9 @@ class Librarian:
         if op.approval == "auto" and op.method != "DELETE":
             used = await self._auto_count(entry, op)
             if used <= op.auto_limit_per_day:
-                result = await self.executor.execute_write(entry, op, request, caller)
+                result = await self.executor.execute_write(
+                    entry, op, await self._filled(request), caller, recorded=request.body
+                )
                 telemetry.write_requests.add(1, {"librarian.api": entry.id, "outcome": "auto"})
                 notice = WriteApproval(
                     fingerprint=request.fingerprint(caller),
@@ -1507,6 +1581,7 @@ class Librarian:
         )
         if problem is not None:
             raise PolicyDenied(problem)
+        await self.uploads.hold(request.body, self._waiting_until())
         return await self.approvals.open(entry, op, request, caller)
 
     async def _run_approved(self, approval: WriteApproval, caller: Caller) -> WriteOutcome:
@@ -1535,8 +1610,18 @@ class Librarian:
         # From the claim on, this approval must reach an end whatever happens: left as
         # "executing", nobody could tell whether the write was made or may be retried.
         try:
+            sent = await self._filled(approval.request)
+        except UploadError as exc:  # nothing was sent
+            await self.approvals.finish(approval, False, None, str(exc))
+            raise WriteRefused(f"approved write could not be sent: {exc}") from exc
+        try:
             result = await self.executor.execute_write(
-                current, current_op, approval.request, caller, noted={"approval": approval.id}
+                current,
+                current_op,
+                sent,
+                caller,
+                noted={"approval": approval.id},
+                recorded=approval.request.body,
             )
         except ApiUnavailable as gone:
             await self.approvals.finish(approval, False, None, str(gone))
@@ -2807,6 +2892,56 @@ class Librarian:
                 note="the answer was too large to take in (over `max_response_bytes`)",
             )
         return rows(compare, body, result.data)
+
+    async def set_redirect_hosts(
+        self, api_id: str, op_id: str, hosts: list[str], by: str
+    ) -> tuple[ApiEntry, Applied]:
+        """A person named the other hosts a read's download may be sent on to (or none
+        any more). Such a redirect is then followed once by `/v1/raw`, without the
+        credential. In effect at once."""
+        entry = self.registry.get(api_id)
+        if entry is None:
+            raise LibrarianError(f"unknown API {api_id!r}")
+        op = entry.operation(op_id)
+        if op is None:
+            raise LibrarianError(f"{api_id!r} has no operation {op_id!r}")
+        if op.access is not Access.READ:
+            raise LibrarianError(f"{op_id} is not a read: only a read's answer is downloaded")
+        names = list(dict.fromkeys(host.strip().lower() for host in hosts if host.strip()))
+        try:
+            changed = Operation.model_validate(
+                {**op.model_dump(mode="json", by_alias=True), "redirect_hosts": names}
+            )
+        except ValidationError as exc:
+            raise LibrarianError(exc.errors()[0]["msg"].removeprefix("Value error, ")) from None
+        what = f"may be sent on to {', '.join(names)}" if names else "is not sent on anywhere"
+        note = f"\n{by} set where a download of `{op_id}` may come from: it {what}."
+
+        def change(base: ApiEntry) -> ApiEntry:
+            operations = [changed if o.id == op_id else o for o in base.operations]
+            return base.model_copy(
+                update={"operations": operations, "notes": (base.notes + note)[:8000]}
+            )
+
+        updated, applied = await self._decide(
+            api_id,
+            change,
+            f"{op_id} {what}",
+            f"{by} decided in the console that a download of `{op_id}` {what}.",
+            by,
+        )
+        await self.audit.record(
+            AuditEvent(
+                event="redirect_hosts_set",
+                caller="console",
+                principal=by,
+                api=api_id,
+                operation=op_id,
+                detail=", ".join(names) or "none",
+                extra={"recorded": applied.recorded},
+            )
+        )
+        return updated, applied
 
     async def set_compare(
         self, api_id: str, op_id: str, compare: Comparison | None, by: str

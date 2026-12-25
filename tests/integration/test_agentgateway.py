@@ -15,6 +15,8 @@ Run:  docker compose -p libagw -f tests/integration/agentgateway/docker-compose.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import re
@@ -422,6 +424,67 @@ async def test_the_gateway_signs_people_in_and_librarian_knows_them_with_proof()
         assert "kim@example.com" in page and "agentgateway" in page
         assert "Approved" in approve(link).text
         assert (await outcome(session, asked["approval"]))["state"] == "executed"
+
+
+async def test_code_beside_an_agent_moves_files_through_the_gateway() -> None:
+    """The plain HTTP routes for code in an agent's sandbox are on the route of everything
+    that is not /mcp. Bodies of megabytes pass in both directions: the gateway's limits
+    for an MCP answer do not apply to them."""
+    file = os.urandom(3_000_000)
+    sha = hashlib.sha256(file).hexdigest()
+    async with httpx.AsyncClient(base_url=GATEWAY, headers=AGENT, timeout=60) as code:
+        sent = await code.post("/v1/uploads", content=file)
+        assert sent.status_code == 201 and sent.json()["sha256"] == sha
+        # As a script with busybox sends it, and reads the answer.
+        encoded = await code.post(
+            "/v1/uploads?encoding=base64&status=200", content=base64.encodebytes(file)
+        )
+        assert encoded.status_code == 200
+        assert encoded.headers["x-librarian-http-status"] == "201"
+        assert encoded.headers["x-librarian-sha256"] == sha
+        # An answer of 1.2 MB as the bytes it came in: over MCP it is "too_large" (above).
+        rows = await code.post("/v1/raw", json={"api": "big", "operation": "getRows"})
+        assert rows.status_code == 200 and len(rows.content) > 1_200_000
+        assert rows.headers["x-librarian-url"] == "http://big:8080/rows.json"
+        assert json.loads(rows.content)["total"] == 12000
+        refused = await code.post(
+            "/v1/raw?status=200",
+            json={"api": "echo", "operation": "postComment", "args": {"key": "PAY-1"}},
+        )
+        assert (refused.status_code, refused.headers["x-librarian-http-status"]) == (200, "403")
+        assert "is not a read" in refused.json()["error"]
+        unknown = await code.post(
+            "/v1/uploads", content=b"x", headers={"Authorization": "Bearer no"}
+        )
+        assert unknown.status_code == 401
+        # A write by the agent's own tool call names what its code uploaded.
+        note = (await code.post("/v1/uploads", content=b"from a file\n")).json()["upload"]
+    async with mcp(GATEWAY, AGENT) as session:
+        asked = await told(
+            session,
+            "write",
+            {
+                "api": "echo",
+                "operation": "postComment",
+                "args": {"key": "PAY-9"},
+                "body": {"body": {"$upload": note}},
+                "reason": "integration",
+            },
+        )
+        link = link_for(asked["approval"])
+        page = page_at(link)
+        assert "Files this write carries" in page and "12 B, 1 line" in page
+        assert "Approved" in approve(link).text
+        done = await outcome(session, asked["approval"])
+        assert done["state"] == "executed"
+        assert done["result"]["data"]["json"] == {"body": "from a file\n"}  # what the API got
+    # Where the gateway signs people in, a script's request needs the person's token too,
+    # and what it uploads is that person's.
+    kim = {"Authorization": f"Bearer {token_of('kim', 'kim-pass')}"}
+    async with httpx.AsyncClient(base_url=PEOPLE, timeout=60) as people:
+        assert (await people.post("/v1/uploads", content=b"x")).status_code in (401, 403)
+        theirs = await people.post("/v1/uploads", content=b"kim's file\n", headers=kim)
+        assert theirs.status_code == 201, theirs.text
 
 
 def test_a2a_as_a_person_through_the_gateway() -> None:

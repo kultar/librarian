@@ -256,6 +256,75 @@ before keep theirs). The audit file is only reported, since librarian appends to
 runs. The command also lists stored credentials that cannot be used (a line break inside), and
 exits 1 while anything is left to do.
 
+## Files and sandboxes
+
+Code beside an agent moves files over `/v1/uploads`, `/v1/plan` and `/v1/raw`
+([Files, for code beside an agent](../README.md#files-for-code-beside-an-agent)).
+
+**A script gets "server returned error: HTTP/1.1 403 Forbidden" and nothing else.**
+That is busybox `wget`: it reads nothing of an answer that is not a success. Add
+`?status=200` to the URL and the answer comes as HTTP 200 with librarian's reason in the
+body and the real status in the header `X-Librarian-Http-Status` (`wget -S` prints it). The
+skill's scripts do this. HTTP 401 is the exception: it is said before these routes, and
+means what it means for a tool call (the agent's key, or its platform's token).
+
+**A script in a kagent sandbox gets HTTP 401, while the agent's tools work.**
+Its request carried no `Authorization` header. On Agent Substrate the gateway puts the
+agent's token in place of that header and leaves a request without one unsigned. Send the
+header with any value (`--header 'Authorization: Bearer x'`); the skill's scripts do.
+
+**An uploaded image or archive arrives shorter than it was, or as text.**
+busybox `wget --post-file` sends the file as a string and stops at its first zero byte.
+Send it base64-encoded to `/v1/uploads?encoding=base64` (the skill's `upload.sh` does), and
+compare the answer's `sha256` with the file's own.
+
+**"this wget cannot send a file (--post-file)"**
+The sandbox has a busybox older than 1.31. Use an image with a newer one, or with GNU
+`wget`.
+
+**"there is no upload ... of yours"**
+The upload's time ran out (`files.upload_keep_minutes` after it was made, unless a write
+named it), it was made by another agent, or the id is wrong. Upload the file again.
+
+**"upload ... is not text; name it with "as": "base64""**
+The file is not UTF-8 text or has a zero byte in it. It can go only where the API takes
+base64: `{"$upload": "<id>", "as": "base64"}`, with whatever field tells the API so (for a
+GitHub blob, `"encoding": "base64"`).
+
+**"... has ... bytes of uploads waiting already"**
+The agent reached `files.upload_kept_bytes`. Uploads go when their time is up; one that a
+waiting write names stays until that write can no longer be approved. Decide the waiting
+writes, or raise the setting.
+
+**"... sent this download on to codeload.github.com, which the operation does not name"**
+The API answered the download with a redirect to another host, and librarian follows a
+redirect only within the API's own. An approver names the host for that one operation: on
+the console, the API's page, search for the operation, *where a download may come from*
+(or `redirect_hosts` in the entry). For GitHub's `repos_download-tarball-archive` and
+`repos_download-zipball-archive` the host is `codeload.github.com`.
+
+**"the answer is larger than ... bytes (files.download_max_bytes)"**
+A raw download is passed on whole or not at all. Raise the setting, with the memory in
+mind: two downloads are held at a time, each about twice its size while it arrives.
+
+**HTTP 503, "2 downloads are being passed on already".**
+A third raw download waited a minute for its turn. Try again; if it keeps happening, the
+downloads are large or their callers slow.
+
+**`/v1/raw` answers 409 with `credential_pending`.**
+The API refused the key (HTTP 401) or has none yet, and the approvers were asked for one,
+as for a tool call. Run the script again once it is there.
+
+**`github-push.sh` says "nothing changed", or sends files nobody edited.**
+It compares the folder with what `github-snapshot.sh` recorded in `.librarian/manifest`:
+every regular file under the folder counts, so a build's output or an editor's backup
+files are changes too. Build elsewhere, or delete them first. A changed mode alone and a
+symbolic link are not sent.
+
+**An approved push fails at its last step with "Update is not a fast forward".**
+The branch moved after the snapshot was taken. Take a new snapshot, apply the change
+again and push: the script never forces a branch.
+
 ## Learning APIs
 
 **Calls return 401, or empty lists for private data, and no credential request appears.**

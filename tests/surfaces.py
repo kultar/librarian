@@ -210,16 +210,17 @@ def _free_port() -> int:
 
 @asynccontextmanager
 async def served(
-    librarian: Librarian, write_apis: tuple[str, ...] = ("tracker",)
+    librarian: Librarian, write_apis: tuple[str, ...] = ("tracker",), host: str = "127.0.0.1"
 ) -> AsyncGenerator[str]:
     """The whole app on a real port, started and stopped as in production (so with its
-    database and its task store set up, and closed afterwards). Yields its address."""
+    database and its task store set up, and closed afterwards). Yields its address.
+    `host`: where it listens, for a caller that is not on this machine (a container)."""
     allow_writes(librarian, write_apis)
     port = _free_port()
     base = f"http://127.0.0.1:{port}"
     librarian.settings.a2a_url = base  # where the agent card sends A2A clients
     app = create_app(librarian, caller_keys=KEYS)
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
     serving = asyncio.create_task(server.serve())
     while not server.started:
         await asyncio.sleep(0.02)

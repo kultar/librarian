@@ -41,6 +41,12 @@ jobs:
       - run: uv run pytest -q
         env:
           LIBRARIAN_TEST_POSTGRES_URL: postgresql+asyncpg://librarian:librarian@localhost:5432/hostile
+      # The same scripts once more where they are meant to run: a small image with busybox
+      # for everything, whose wget sends a file as a string and reads no refusal.
+      - name: The skill's scripts in an Alpine container
+        run: uv run pytest -q tests/test_skill_scripts.py
+        env:
+          LIBRARIAN_TEST_SANDBOX_IMAGE: alpine:3.22
       - name: Validate example registry
         run: uv run librarian registry validate
         env:

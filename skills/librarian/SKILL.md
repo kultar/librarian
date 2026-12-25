@@ -87,6 +87,37 @@ fact came from when it matters.
 - Something you may have to repeat (a retry after an error) gets an `idempotency_key` of your
   choosing: the same key never makes the same change twice.
 
+## Files: do not type them
+
+A file you type is a file you may shorten or get wrong, and you cannot type an image. Where
+you have a shell (a sandbox), let code move files. The scripts for it are beside this file:
+run them with `sh` (`sh <this folder>/upload.sh FILE`). They need `LIBRARIAN_URL` in the
+environment: where librarian is served, which is the address of this tool server without
+`/mcp`. Keep the files you work on where your sandbox keeps files between your turns.
+
+- **Sending a file.** `upload.sh FILE` hands the file to librarian and prints what a
+  write names it by: `{"$upload": "<id>"}`. Put exactly that where the file's content goes
+  in the body of a `write` or a `write_plan`. For a file that is not text it prints
+  `{"$upload": "<id>", "as": "base64"}`, which goes where the API takes base64. The person
+  who approves sees each file's size and can read it. An upload is kept for about an hour
+  unless a write names it; after that, upload the file again.
+- **Getting a file.** `download.sh '<what execute takes, as JSON>' OUT` keeps the API's
+  answer in the file OUT, as the bytes it came in. Use it for anything you will not read
+  yourself: an archive, an image, a large file. To read an answer, use `execute`.
+- **A repository on GitHub.** `github-snapshot.sh OWNER REPO REF DIR` puts the
+  repository's files into `DIR`. Edit them there in place, then run
+  `github-push.sh DIR BRANCH "MESSAGE"` (add `new` to create the branch). It uploads what
+  changed, sends the plan itself and prints the approval id: ask `write_status` about that
+  id. Do not build the tree step by hand when you can run the script, and do not run it a
+  second time for the same change.
+- If you ever send such a request yourself and not with a script: every request to
+  librarian needs an `Authorization` header (your key where you have one, any word where
+  your platform signs your requests), and `?status=200` on the address makes a refusal
+  readable.
+- When a script says why something did not work, those are librarian's or the API's own
+  words: act on them as you would on a tool's answer. `write_not_enabled` and
+  `credential_pending` mean a person has been asked, as they do for a tool.
+
 ## When librarian has to ask a person
 
 - `credential_pending`: librarian has no key for that API yet, and the people who can add one

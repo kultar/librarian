@@ -499,6 +499,32 @@ async def test_an_actor_reads_through_librarian_and_the_audit_names_agent_and_se
     assert keyed.caller == "agent-a" and "via" not in keyed.extra
 
 
+async def test_code_in_an_actors_sandbox_is_the_same_agent_over_plain_http(
+    librarian: Librarian, substrate: FakeSubstrate, audit: MemoryAuditSink
+) -> None:
+    """A script beside the agent has no key either: the platform signs its requests as
+    it signs the agent's tool calls. Over the plain HTTP routes it is that agent, with
+    the session it runs in recorded, and one no rule matches is refused there too."""
+    http = await served(librarian, substrate)
+    http.headers["Authorization"] = f"Bearer {substrate.token()}"
+    made = await http.post("/v1/uploads", content=b"a file from the sandbox\n")
+    assert made.status_code == 201, made.text
+    upload = next(ev for ev in audit.events if ev.event == "upload")
+    assert upload.caller == "payments/release-notes"
+    assert upload.extra["via"] == "actor/kagent/sess-1 uid=uid-1 session=session-1"
+    got = await http.post("/v1/raw", json={"api": "tracker", "operation": "whoami"})
+    assert got.status_code == 200 and got.json() == {"me": 1}
+    call = next(ev for ev in audit.events if ev.event == "call")
+    assert call.caller == "payments/release-notes" and call.extra["raw"] is True
+    assert call.extra["via"] == "actor/kagent/sess-1 uid=uid-1 session=session-1"
+    # The upload is that agent's, whichever of its sessions names it later.
+    kept = await librarian.uploads.known(made.json()["upload"])
+    assert kept is not None and kept.agent == "payments/release-notes"
+    http.headers["Authorization"] = f"Bearer {substrate.token(aud=['someone-else'])}"
+    refused = await http.post("/v1/uploads", content=b"x")
+    assert refused.status_code == 401 and "error" in refused.json()
+
+
 async def test_the_server_answers_401_403_and_503_with_the_reason(
     librarian: Librarian, substrate: FakeSubstrate, caplog: pytest.LogCaptureFixture
 ) -> None:

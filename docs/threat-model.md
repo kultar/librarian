@@ -110,6 +110,16 @@ high-value target. This document lists what we defend against, how, and what is 
   flow, lasting long, is that risk for longer and across more writes. Grant the writes whose
   worst case is acceptable (opening a pull request, not merging one), pin the arguments that
   matter, cap the uses a day, and prefer short expiries.
+- **A file a write carries** (an upload named in its body, `{"$upload": ...}`) is part of
+  what is approved. When the write is asked for, the reference is completed with the
+  file's size and SHA-256; the approver is shown each file and can read it; and just before
+  sending, the bytes are checked against that hash, so a file cannot be swapped between the
+  approval and the write. A reference is taken only for the asking agent's own upload,
+  made for the same person, and only where the request itself wrote it: what a later step
+  of a plan takes from an earlier step's answer is sent as it is and never opens a file,
+  so an API cannot name another agent's upload into a write. **Residual risk:** as with a
+  long body typed by hand, a person can approve a file without reading it. The page says
+  how large each file is and what is there now where the entry declares it (`compare`).
 - **Defense in depth:** scope credentials (read key read-only; write key only what is needed).
 
 ### T2. Prompt injection through API responses or requests
@@ -118,6 +128,12 @@ high-value target. This document lists what we defend against, how, and what is 
 - **Residual risk:** injected text could steer the planner to read *other*
   data the same caller is allowed to read and include it in the answer. Per-agent API allowlists
   and limits inside an API bound this to what the caller could already read through `execute`.
+
+- **Bytes for code** (`/v1/raw`) go to a script in the agent's sandbox, not to a model,
+  and are neither shaped nor labelled. What the script does with them is the sandbox's
+  business: an archive is unpacked by the sandbox's own `tar`, a file the agent then reads
+  is as untrusted as any tool result. librarian's part is that the read was one the agent
+  may make, from the API it names.
 
 - **People are steered too, by what they are shown.** An approver reads what the agent wrote:
   its reason, its arguments, the name of an API it onboarded. On the pages all of it is
@@ -190,6 +206,12 @@ high-value target. This document lists what we defend against, how, and what is 
   (file store: `0600` files, path traversal rejected).
 - Credentials are only attached to requests for the entry's own origin; off-origin redirects are
   never followed, so a compromised API can't bounce the token elsewhere.
+- The one redirect that is followed elsewhere is a download's (`/v1/raw`), to a host a
+  person named for that operation (`redirect_hosts`): once, over HTTPS on the usual port,
+  with no credential and no header of the call. Bytes cannot be cleaned of a secret, so a
+  raw answer that holds the credential it was asked with is refused whole. A redirect's
+  link is often a credential itself (a signed link, good for minutes): librarian uses it
+  and tells the caller and the audit trail only the host and the path.
 - Callers cannot supply credentials (prevents "use my key against my server" data poisoning).
 - Internal secrets (caller keys, the link-signing key) live under the reserved `librarian/` prefix.
   Registry entries may not reference that prefix and approvers are never offered it, so no entry
@@ -222,6 +244,9 @@ high-value target. This document lists what we defend against, how, and what is 
 - `internal_hosts` narrows that exception to hosts matching the listed patterns (e.g.
   `*.internal.example.com`): they may resolve to private addresses, but never to loopback or
   link-local, and DNS pinning still applies. A pattern can't be a bare `*`.
+- A download's redirect to another host (`redirect_hosts`) is held to public addresses
+  with the same pinning, also for a verified entry: naming a host vouches for the name, not
+  for where it resolves. It is followed for `/v1/raw` only, and never further.
 - Internal APIs belong in human-reviewed `verified` entries; keep `allow_private_networks` off
   and list only the domains you mean in `internal_hosts`. The review page and the audit log say
   when an entry was learned under such a pattern.
@@ -308,6 +333,18 @@ audited; and the operator, through the database, the config and the registry dir
   An agent that waits for a decision (`write_status` with `wait_seconds`) waits at most
   `mcp_max_wait_seconds`, and while it does librarian looks at the database every two seconds,
   which is less than the agent asking again and again would cost.
+- **Files are bounded in size, number and time.** An upload is at most
+  `files.upload_max_bytes`, one agent has at most `files.upload_kept_bytes` kept, one write
+  carries at most four times the largest upload, and an upload goes when its time is up
+  (`files.upload_keep_minutes`; the approval's own time for a write that waits). A raw
+  download is at most `files.download_max_bytes` and is refused, not cut, above that. It is
+  held in memory while it is passed on, so two are held at a time and a third waits (HTTP
+  503 after a minute); it is sent a piece at a time, and a caller that stops reading is
+  given up on after a minute and four seconds for each megabyte, so it holds neither the
+  place nor the memory. A download counts against the agent's rate limit for the API like
+  any read; uploads are held to the amount an agent may have kept. **Residual risk:**
+  uploads are kept in the database; size it for `files.upload_kept_bytes` times the agents
+  that use them, or lower the setting.
 - **A write always ends.** Once a replica has taken an approved write to send it, its approval
   reaches a final state whatever happens: the API's answer, "not sent", "may have reached the
   API", or, if the replica stopped in the middle, "interrupted" (closed after fifteen minutes,
@@ -323,6 +360,12 @@ audited; and the operator, through the database, the config and the registry dir
 
 ### T8. Caller impersonation
 - Per-agent bearer keys, compared in constant time.
+- The plain HTTP routes for code beside an agent (`/v1/uploads`, `/v1/plan`, `/v1/raw`) are
+  behind the same check as the tools: the agent's key or its platform's token, and a
+  person's token where one is sent. A script has no identity of its own and gets nothing
+  the agent's tool calls would not. On Agent Substrate that token is minted by the gateway
+  for the actor the request comes from: code in a sandbox can send any header, and cannot
+  choose whose token replaces it.
 - Per-agent API allowlists (glob patterns) are enforced by the policy engine and also hide
   disallowed APIs from discovery (`capabilities`, planner tools). Onboarding and writes are
   separate per-agent permissions.

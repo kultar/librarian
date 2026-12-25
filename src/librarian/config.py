@@ -140,6 +140,22 @@ class GrantSettings(BaseModel):
     notify_owner: bool = True
 
 
+class FileSettings(BaseModel):
+    """Files that code hands to librarian, or gets from it, without a model in between:
+    uploads that a write names, and the bytes of a read as they came."""
+
+    # The largest single upload, in bytes. 0 switches uploads off.
+    upload_max_bytes: int = Field(default=5_000_000, ge=0)
+    # How long an upload is kept when nothing names it. One that a write waiting for
+    # approval names is kept for as long as that approval can still be given.
+    upload_keep_minutes: float = Field(default=60, gt=0)
+    # How much one agent may have uploaded and not yet used up or lost to time.
+    upload_kept_bytes: int = Field(default=200_000_000, ge=0)
+    # The largest answer `/v1/raw` passes on, in bytes; it is held in memory meanwhile.
+    # 0 switches raw downloads off.
+    download_max_bytes: int = Field(default=50_000_000, ge=0)
+
+
 class WriteSettings(BaseModel):
     # Who may approve a write: the requester (the person the agent acts for, or the
     # agent's owner), members of the approver group, or either.
@@ -517,6 +533,7 @@ class Settings(BaseSettings):
     notifier: NotifierSettings = Field(default_factory=NotifierSettings)
     publish: PublishSettings = Field(default_factory=PublishSettings)
     writes: WriteSettings = Field(default_factory=WriteSettings)
+    files: FileSettings = Field(default_factory=FileSettings)
     learning: LearningSettings = Field(default_factory=LearningSettings)
     drift: DriftSettings = Field(default_factory=DriftSettings)
     principals: PrincipalSettings = Field(default_factory=PrincipalSettings)

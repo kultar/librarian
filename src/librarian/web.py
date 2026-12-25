@@ -27,6 +27,7 @@ from librarian.compare import Compared
 from librarian.config import ApproverSettings
 from librarian.credentials import CredentialBroker, CredentialRequest
 from librarian.plans import PlannedStep, Ref
+from librarian.uploads import UPLOAD_KEY, references
 
 log = logging.getLogger(__name__)
 
@@ -552,6 +553,34 @@ def _bytes(size: int) -> str:
     return f"{size:,} B"
 
 
+def _uploaded(body: Any, approval_id: str, token: str) -> str:
+    """The files a write carries by reference (`librarian.uploads`): where each goes in
+    the body, how large it is, and a link to read it. The request shows only the
+    reference, so this is where an approver sees what will be sent in its place."""
+    found = references(body)
+    if not found:
+        return ""
+    e = html.escape
+    rows: list[str] = []
+    for where, ref in found:
+        size, lines = ref.get("bytes"), ref.get("lines")
+        what = _bytes(size) if isinstance(size, int) else "size unknown"
+        if isinstance(lines, int):
+            what += f", {lines:,} line{'' if lines == 1 else 's'}"
+        elif ref.get("as") == "base64":
+            what += ", sent base64-encoded"
+        link = f"/approvals/{approval_id}/uploads/{ref.get(UPLOAD_KEY, '')}?t={token}"
+        rows.append(
+            f"<tr><td><code>{e(where)}</code></td><td>{what}</td>"
+            f"<td><a href='{e(link)}'>read it</a></td></tr>"
+        )
+    return (
+        "<h3>Files this write carries</h3><p class=muted>Uploaded by the agent's own code and "
+        "sent as they are, where the request above names them. Checked against their hash "
+        f"when the write is sent.</p><table class=uploads>{''.join(rows)}</table>"
+    )
+
+
 def _compared(found: Compared | None) -> str:
     """What is there now beside what a write puts there, where the API's entry says how
     to read that: a row for each thing the write carries. Sizes, so that a file about to
@@ -569,7 +598,12 @@ def _compared(found: Compared | None) -> str:
     lines: list[str] = []
     for row in found.rows:
         now = _bytes(row.now) if row.now is not None else "not there"
-        after = _bytes(row.after) if row.after is not None else "not in this request"
+        if row.gone:
+            after = "removed"
+        elif row.after is not None:
+            after = _bytes(row.after)
+        else:  # named by something else than its content: an id, a value of another step
+            after = "its content is not in this request"
         if row.lines is not None:
             after += f", {row.lines:,} line{'' if row.lines == 1 else 's'}"
         name = f"<code>{e(row.name)}</code>" if row.name else ""
@@ -635,6 +669,7 @@ def _plan_form(
             f"(step <code>{e(step.id)}</code>)</p>"
             + (f"<table>{args}</table>" if args else "")
             + (f"<pre>{_plan_body(step.shown()['body'])}</pre>" if step.body is not None else "")
+            + _uploaded(step.shown()["body"], approval.id, token)
             + _compared((compared or {}).get(step.id))
             + "</div>"
         )
@@ -769,7 +804,8 @@ always differ. You can revoke this at any time.</p>
     return f"""<h1>Approve a write to {e(approval.api_name)}</h1>
 <p class=lede><b>{e(approval.agent)}</b> wants to run <code>{e(approval.operation)}</code>
 {for_whom}. Nothing is sent until you decide.</p>{err}
-<div class=card><dl>{details}</dl>{args_html}{body_html}{_compared((compared or {}).get(""))}</div>
+<div class=card><dl>{details}</dl>{args_html}{body_html}
+{_uploaded(req.body, approval.id, token)}{_compared((compared or {}).get(""))}</div>
 <div class=card><h2>Approve once</h2><p class=muted>Runs exactly this request, once.</p>
 <form method=post>{hidden}<input type=hidden name=action value=once>
 <button>Approve this write</button></form></div>
@@ -782,6 +818,8 @@ always differ. You can revoke this at any time.</p>
 # For an approval: by step ("" for a single write), what is there now beside what the
 # write puts there. It reads from the API, so it is asked only when the page is opened.
 Compare = Callable[[WriteApproval], Awaitable[dict[str, Compared]]]
+# The bytes of an upload, by its id (None: no longer kept).
+UploadContent = Callable[[str], Awaitable[bytes | None]]
 
 
 def approval_routes(
@@ -789,6 +827,7 @@ def approval_routes(
     settings: ApproverSettings,
     as_form: AsForm | None = None,
     compare: Compare | None = None,
+    upload: UploadContent | None = None,
 ) -> list[Route]:
     async def authorized(
         request: Request, token: str
@@ -874,9 +913,37 @@ def approval_routes(
             "ok", "Approved", f"{made}{extra} The outcome is posted to the notification thread."
         )
 
+    async def read_upload(request: Request) -> Response:
+        """A file the write carries, for whoever may decide the write, while it waits."""
+        approval, _, denied = await authorized(request, request.query_params.get("t", ""))
+        if denied is not None or approval is None:
+            return denied or _notice("bad", "Error", "Something went wrong.", 400)
+        wanted = request.path_params["upload_id"]
+        bodies = (
+            [step.shown()["body"] for step in approval.steps]
+            if approval.steps
+            else [approval.request.body]
+        )
+        named = [ref for body in bodies for _, ref in references(body)]
+        ref = next((ref for ref in named if ref.get(UPLOAD_KEY) == wanted), None)
+        data = await upload(wanted) if upload is not None and ref is not None else None
+        if ref is None or data is None:
+            return _notice("note", "Not here", "This write names no such file.", 404)
+        is_text = ref.get("as") != "base64"
+        return Response(
+            data,
+            media_type="text/plain; charset=utf-8" if is_text else "application/octet-stream",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": "inline" if is_text else "attachment",
+                "Cache-Control": "no-store",
+            },
+        )
+
     return [
         Route("/approvals/{approval_id}", show, methods=["GET"]),
         Route("/approvals/{approval_id}", submit, methods=["POST"]),
+        Route("/approvals/{approval_id}/uploads/{upload_id}", read_upload, methods=["GET"]),
     ]
 
 
