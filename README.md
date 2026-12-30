@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.27)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.28)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.27.0
+docker pull ghcr.io/kultar/librarian:0.28.0
 ```
 
 ### What happens on a request
@@ -1739,6 +1739,14 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   asked for (`lines`) or the lines that contain a text (`find`), `too_large` says so and
   holds the command that gets all of it into a file, and an answer that was withheld is
   in the audit trail
+- **v0.28**: a link for one download. Code beside an agent sometimes runs where it must
+  hold no identity of its own: a sandbox that runs what nobody has reviewed, such as the
+  tests of a pull request. Such a place may not ask librarian for anything, and still
+  needs one thing brought to it, such as a repository's archive at one commit. The agent
+  asks for a link to that one read (`/v1/links`), and whoever holds the link collects the
+  answer once, within minutes, with no key; the read is made as the agent that asked, on
+  its record. Only a hash of a link is kept, and there are no links until a person
+  switches them on (`files.link_minutes`)
 
 ### Next
 
