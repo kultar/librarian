@@ -85,4 +85,7 @@ def asgi_middleware(app: Any) -> Any:
         )
     except ImportError:
         return app
-    return OpenTelemetryMiddleware(app, excluded_urls="/healthz")
+    # A span holds the address a request came to, and a link's address holds its token:
+    # the collection of a link (`/v1/links/<token>`) is not traced here. The read it
+    # makes has a span of its own, as any read has.
+    return OpenTelemetryMiddleware(app, excluded_urls="/healthz,/v1/links/")

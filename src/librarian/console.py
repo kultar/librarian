@@ -329,6 +329,8 @@ EVENT_LABELS = {
     "compare_set": "Comparison set",
     "redirect_hosts_set": "Download hosts set",
     "upload": "Upload",
+    "link_made": "Link made",
+    "link_collected": "Link collected",
     "too_large": "Answer too large",
     "auth_set": "Authentication set",
     "person_disconnected": "Signed out",

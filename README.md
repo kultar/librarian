@@ -776,16 +776,20 @@ A model talks to librarian through tools, and a tool call's arguments are writte
 model. For a file that means the model types the file: it shortens and paraphrases, it
 once wrote a stand-in where two thousand lines should have been, and it cannot type an image
 at all. The other way round, an archive or an image is never handed to a model. But an
-agent's sandbox usually has a shell, and code there can move files as they are. Three plain
+agent's sandbox usually has a shell, and code there can move files as they are. Plain
 HTTP routes on the agents' listener let it. They are authenticated exactly as the tools are
 (the agent's key, or the token its platform attaches), so a script's request is the agent's
-own: the same rules, limits, approvals and audit record.
+own: the same rules, limits, approvals and audit record. The one route that asks for no
+key is the last in the table, [a link for one download](#a-link-for-one-download): there
+is no such thing until a person switches it on.
 
 | Route | Send | Get |
 |---|---|---|
 | `POST /v1/uploads` | the bytes of one file | `{"upload": "<id>", "bytes": ..., "sha256": ..., "text": true, "kept_until": ...}`; the id, the hash and `text` also as headers (`X-Librarian-Upload`, `X-Librarian-Sha256`, `X-Librarian-Text`) |
 | `POST /v1/plan` | what `write_plan` takes, as JSON | what `write_plan` answers; its `status` and `approval` also as headers (`X-Librarian-Status`, `X-Librarian-Approval`) |
 | `POST /v1/raw` | what `execute` takes, as JSON (without `select`, `max_pages`, `lines` and `find`) | the API's answer as the bytes it came in, with its status and content type, and where it came from in `X-Librarian-Url` |
+| `POST /v1/links` | what `/v1/raw` takes | `{"link": "<address>/v1/links/<token>", "expires_at": ..., "id": ..., "command": "wget -q -O FILE '<link>'", "or_with_curl": ...}`; the link and its time also as headers (`X-Librarian-Link`, `X-Librarian-Link-Until`). Only where `files.link_minutes` is set |
+| `GET /v1/links/<token>` | nothing, and no key | what `/v1/raw` would answer the agent that asked for the link: once |
 
 **A write names an upload** where the content goes, in a `write`, a `write_plan` or a plan
 sent to `/v1/plan`: `{"content": {"$upload": "<id>"}}`, or
@@ -827,7 +831,8 @@ operation: on the console, search the API's operations for the read and follow *
 download may come from*, or
 `redirect_hosts` in the [registry entry](docs/registry.md#a-download-from-another-host-redirect_hosts).
 Such a redirect is followed once, over HTTPS on the usual port, without the credential, to
-a public address, and only for `/v1/raw`: a tool call is never sent on to another host.
+a public address, and only for a raw download (`/v1/raw`, or a link to one): a tool call is
+never sent on to another host.
 The link itself, which often is what lets its holder in, is used and not told: the caller
 learns the host and the path.
 
@@ -853,6 +858,8 @@ whatever it is, with librarian's reason in the body.
 ```bash
 sh upload.sh logo.png                            # {"$upload": "9c1e...", "as": "base64"}
 sh download.sh '{"api": "github", "operation": "repos_get-content", "args": {...}}' out.bin
+sh link.sh '{"api": "github", "operation": "repos_download-tarball-archive", "args": {...}}'
+# http://librarian.example.com:8080/v1/links/4nZ...  (and until when it is good)
 
 sh github-snapshot.sh acme payments main work/   # the repository's files at main, into work/
 # ... the agent edits files in work/ in place ...
@@ -861,7 +868,8 @@ sh github-push.sh work/ agent/billing "Billing: add tax"     # or: ... "message"
 ```
 
 `upload.sh` prints the reference to put in a write's body; `download.sh` keeps a read's
-answer in a file. An agent that asks `execute` for an answer too large to hand over is
+answer in a file. `link.sh` asks for [a link](#a-link-for-one-download) to one read and
+prints it: for code elsewhere that holds no key, which collects with one `wget`. An agent that asks `execute` for an answer too large to hand over is
 given the request for it, and a `wget` command that does the same without the script
 ([a text too large to hand over](#big-apis)). `github-snapshot.sh` downloads the archive of a commit and records every
 file's hash. `github-push.sh` uploads the files that changed since, each checked against
@@ -879,6 +887,48 @@ served librarian and a stand-in for GitHub's API (`tests/test_skill_scripts.py`;
 workflow does both with every commit). What was
 run by hand, against GitHub itself and from a kagent sandbox, is in
 [how this is tested](docs/integrations.md#how-this-is-tested).
+
+### A link for one download
+
+Some code must hold no identity of its own: a throwaway sandbox that runs what nobody has
+reviewed (the tests of a pull request) must not be able to ask librarian for anything. But
+it needs one thing brought to it, such as a repository's archive at one commit. The agent,
+which has an identity, asks for a link to that one read (`POST /v1/links`, with what
+`/v1/raw` takes) and hands the link over. Whoever holds it collects the answer with
+`wget -q -O FILE '<link>'`: once, within minutes, with no key.
+
+- **Off unless a person switches it on.** `files.link_minutes` says how long a link is good
+  for, from 1 to 60 minutes; `0`, the default, means there are no links (HTTP 404, with
+  that reason). A link hands a read to whoever holds it, which widens who receives what an
+  agent may read. Raw downloads have to be on as well (`files.download_max_bytes`).
+- **Asking is checked as the download would be**, as far as that is known before anything
+  is sent: the API and the operation exist, it is a read, and it is inside what the agent
+  may do. A link that could never be collected is not made (HTTP 403 with the reason, on
+  record as a denial). Asking for a link reads nothing.
+- **The read is the agent's own**, made when the link is collected: under the agent's rules
+  as they were when it asked and the registry as it is then, counted against its rate
+  limit, with the credential librarian holds for it. The answer and each refusal are those
+  of `/v1/raw`, within the same size and the same two places. The audit trail has the
+  agent asking (`link_made`), the read itself, and `link_collected` with the status and
+  the size. Who collected is not known, and the record says nothing about them.
+- **Once, and for minutes.** A link is used up by its first collection, whatever comes of
+  it: an answer of librarian's own then says so (`"link": "used up: ..."`), and the agent
+  asks for a new link. Only a collection that found no free place (HTTP 503) leaves the
+  link as it was. A second collection, at the same moment or through another replica, is
+  answered HTTP 410, and so is one after the link's time; a token nobody made, or one
+  whose time was over an hour ago, HTTP 404. An agent may have 20 links waiting to be
+  collected (HTTP 429 for one more).
+- **The token is told once and kept nowhere.** It is 32 random bytes in the link. librarian
+  keeps its SHA-256 and finds the link by that; the audit trail and the console name a
+  link by an `id` that has nothing to do with the token, and librarian's own access log and
+  traces leave the token out. What stands in front of librarian (a gateway, an ingress)
+  sees a link's address like any other address.
+- **Collected with anything that speaks HTTP.** No header is asked for, and one a platform
+  adds on the way is not looked at. Only a GET collects. `?status=200` and
+  `X-Librarian-Http-Status` work as on the other routes. The link names the address the
+  agent's own request came to, like the command in a `too_large` answer. Opened in a
+  browser it is a file to save, never a page, and its answer says `Cache-Control: no-store`:
+  nothing on the way keeps a download to hand it out again.
 
 ## The console
 
@@ -1234,7 +1284,7 @@ name in capitals, with `__` between the levels (`writes.max_grant_days` is
 | `host` | `127.0.0.1` | Address the listener for agents (A2A and MCP) binds to |
 | `port` | `8080` | Its port |
 | `public_url` | `http://127.0.0.1:8080` | Where approvers' browsers reach the pages; every link librarian sends starts with it |
-| `a2a_url` |  | The A2A address advertised in the agent card, when agents and people reach librarian at different addresses. Default: `public_url`. Its port and scheme also complete the address a `too_large` answer gives for `/v1/raw`, where an agent's request named the same Service without them ([more](#big-apis)) |
+| `a2a_url` |  | The A2A address advertised in the agent card, when agents and people reach librarian at different addresses. Default: `public_url`. Its port and scheme also complete the address a `too_large` answer gives for `/v1/raw`, and the address of a link (`/v1/links`), where an agent's request named the same Service without them ([more](#big-apis)) |
 | `pages_host` | `127.0.0.1` | Address of the separate listener for the pages and the console (see `pages_port`) |
 | `pages_port` |  | Serve the pages and the console on their own listener. Needed with `approvers.mode: trusted_header`, so that only the sign-in proxy reaches them; the agents' listener then serves no pages |
 | `mcp_enabled` | `true` | Serve the skills as MCP tools at `/mcp` |
@@ -1367,6 +1417,7 @@ name in capitals, with `__` between the levels (`writes.max_grant_days` is
 | `files.upload_keep_minutes` | `60` | How long an upload is kept, and as long again once a write names it. One whose write waits for a person is kept until that write can no longer be approved |
 | `files.upload_kept_bytes` | `200000000` | How much one agent may have uploaded and not yet lost to time |
 | `files.download_max_bytes` | `50000000` | The largest answer passed on as bytes (`/v1/raw`). Two are held in memory at a time, each about twice its size while it arrives. `0`: no raw downloads |
+| `files.link_minutes` | `0` | How many minutes [a link for one download](#a-link-for-one-download) is good for, at most `60`: whoever holds the link collects that one answer once, with no key, as a read of the agent that asked. `0`: no links |
 
 **People: who an agent acts for, and who approves**
 

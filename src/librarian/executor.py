@@ -249,6 +249,30 @@ class Executor:
             telemetry.call_duration.record((time.monotonic() - started) * 1000, attributes)
             return got
 
+    async def check_read(self, request: CallRequest, caller: Caller) -> None:
+        """Refuse a read this caller may not make, as `download` does before it sends
+        anything, with the refusal on record. For a read that is made later (a link to
+        it): nothing is sent, no credential is looked for and nothing counts against
+        the rate limit. The read itself is checked again, in full, when it is made."""
+        if self.policy.registry.get(request.api) is None:
+            await self.policy.registry.refresh_stored()
+        decision = self.policy.check(request, caller)
+        if decision.allowed:
+            return
+        telemetry.denials.add(1, {"librarian.api": request.api})
+        await self.audit.record(
+            AuditEvent(
+                event="denied",
+                caller=caller.agent,
+                principal=caller.principal,
+                api=request.api,
+                operation=request.operation,
+                detail=decision.reason,
+                extra=via(caller),
+            )
+        )
+        raise PolicyDenied(decision.reason)
+
     async def _download(self, request: CallRequest, caller: Caller, limit: int) -> Download:
         if self.policy.registry.get(request.api) is None:
             await self.policy.registry.refresh_stored()

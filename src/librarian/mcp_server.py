@@ -116,6 +116,13 @@ def _address(ctx: Context, librarian: Librarian, pages: int = 1) -> str | None:
     request: Any = ctx.request_context.request
     if request is None:
         return None  # not over HTTP: there is no such address
+    return came_to(request, librarian)
+
+
+def came_to(request: Any, librarian: Librarian) -> str | None:
+    """The address a request came to, as its sender wrote it (see `_address`): also what
+    a link made for that sender starts with (`/v1/links`). None where the request names
+    librarian in a way that cannot be repeated."""
     forwarded = _first(request.headers.get("x-forwarded-host"))
     host = forwarded or str(request.url.netloc)
     if not _HOST.fullmatch(host):

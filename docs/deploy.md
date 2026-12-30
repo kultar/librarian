@@ -55,6 +55,7 @@ out to; the only thing that connects *in* is approvers' browsers.
 |---|---|---|
 | Agents, LiteLLM | `librarian.librarian.svc:8080` (A2A at `/`, MCP at `/mcp`, files for code in an agent's sandbox at `/v1/`) | Inside the cluster. For agents elsewhere, `ingress.a2a` on an internal address, or a route on your [agentgateway](integrations.md#agentgateway) (`agentgateway.enabled`). A proxy in front has to let an upload through: up to `files.upload_max_bytes` and a third more (nginx takes 1 MB unless told otherwise). |
 | Approvers' browsers | the approval pages (`ingress.pages`, at `publicUrl`) | Only approvers need to reach them: an **internal** address on your VPN or office network is enough. |
+| Code that holds a link and no key (only where `files.link_minutes` is set) | the agents' listener, `GET /v1/links/<token>` | From where that code runs, for example a sandbox for unreviewed code: that one path and nothing else. See [a link for one download](../README.md#a-link-for-one-download). |
 
 Nothing else connects in. Slack only shows a link (no webhooks or interactive buttons), the
 GitHub App has no webhook, your identity provider sends the *browser* back to the callback
@@ -533,7 +534,9 @@ task that waited carries on within a couple of seconds.
 
 Files that code uploads (`/v1/uploads`) are in the database too: an upload made through one
 replica is named, shown to the approver and sent through any other. Each replica holds its
-own raw downloads (`/v1/raw`) in memory while it passes them on, two at a time.
+own raw downloads (`/v1/raw`) in memory while it passes them on, two at a time. A link to
+a download (`/v1/links`) is in the database as well: it is made through one replica and
+collected through any other, and of two collections at the same moment one gets it.
 
 ## Running it
 
@@ -564,6 +567,12 @@ own raw downloads (`/v1/raw`) in memory while it passes them on, two at a time.
   of uploads kept; they go after `files.upload_keep_minutes`, or when the write that names
   them can no longer be approved. `0` for `files.upload_max_bytes` or
   `files.download_max_bytes` switches either off.
+- **Links for code that holds no key** ([what they are](../README.md#a-link-for-one-download))
+  are off until you set `files.link_minutes` (in the chart: under `config.files`). Whoever
+  collects a link has to reach the agents' listener, with no key: where a gateway or a
+  network policy stands in front of it, `GET /v1/links/*` has to be let through from where
+  that code runs, and nothing else from there. That gateway sees the link's address;
+  librarian's own access log and traces leave the token out.
 - **Turning things on later**: writes per agent (`write_apis`; the operations themselves are
   enabled from the Slack card or the console when an agent first asks), standing grants
   (`config.writes.grants`; approvers also create them from the approval page of a write or a

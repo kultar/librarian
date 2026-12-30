@@ -480,6 +480,46 @@ async def test_any_file_goes_up_and_any_answer_comes_down(
     assert not await box.does("-e", "no.bin")
 
 
+async def test_a_link_is_asked_for_with_the_key_and_collected_without_one(
+    librarian: Librarian, github: GitHub, router: Router, box: Sandbox
+) -> None:
+    """The agent's side asks for a link with the skill's script. The other side has no
+    key and none of the skill: one `wget` with the link, once."""
+    librarian.settings.files.link_minutes = 5
+    picture = bytes(range(256)) * 40  # every byte there is, zero among them
+    router.add("GET", f"{REPO}/commits/logo", lambda r: httpx.Response(200, content=picture))
+    ask = json.dumps(
+        {"api": "github", "operation": "repos_get-commit", "args": {**ARGS, "ref": "logo"}}
+    )
+    code, said = await box.script("link.sh", ask)
+    assert code == 0, said
+    link, good = said.splitlines()
+    assert link.startswith(f"{box.base}/v1/links/")
+    assert re.fullmatch(r"good for one collection until 20\d\d-\d\d-\d\dT[0-9:+]+", good), good
+    collect = 'wget -q -O "$2" "$1"'  # as the command librarian gives, and nothing else
+    code, out = await box.sh(collect, None, link, f"{box.work}/got.png")
+    assert code == 0, out.decode()
+    assert await box.read("got.png") == picture
+    # Once: the same command again gets nothing, and asked why, it is told.
+    code, _ = await box.sh(collect, None, link, f"{box.work}/again.png")
+    assert code != 0 and not await box.does("-s", "again.png")
+    code, out = await box.sh('wget -q -O - "$1?status=200"', None, link)
+    assert code == 0 and "this link was used already" in out.decode()
+    # What librarian refuses to make a link for is said in its words.
+    code, said = await box.script(
+        "link.sh", json.dumps({"api": "github", "operation": "git_create-blob", "args": ARGS})
+    )
+    assert code != 0 and "no link was made (HTTP 403)" in said and "is not a read" in said
+    code, said = await box.script("link.sh", ask, key="wrong")
+    assert code != 0 and "(HTTP 401): librarian does not know who is asking" in said
+    librarian.settings.files.link_minutes = 0
+    code, said = await box.script("link.sh", ask)
+    assert code != 0 and "no link was made (HTTP 404)" in said
+    assert "links are switched off here" in said
+    code, said = await box.script("link.sh")
+    assert code != 0 and "usage: link.sh REQUEST" in said
+
+
 @pytest.mark.skipif(bool(IMAGE), reason="looks at what a script sends, on this machine")
 async def test_without_a_key_the_header_is_there_for_the_platform_to_replace(
     tmp_path: Path,

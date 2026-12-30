@@ -51,6 +51,7 @@ from tests.surfaces import (
     a2a_task,
     a2a_write,
     approve_the_write,
+    link_read,
     mcp_at,
     mcp_plan,
     mcp_read,
@@ -113,7 +114,12 @@ def _json(result: Any) -> str:
 
 
 Surface = Callable[..., Awaitable[Reply]]
-READS: dict[str, Surface] = {"service": service_read, "a2a": a2a_read, "mcp": mcp_read}
+READS: dict[str, Surface] = {
+    "service": service_read,
+    "a2a": a2a_read,
+    "mcp": mcp_read,
+    "link": link_read,  # the answer as bytes, to code that holds a link and no key
+}
 WRITES: dict[str, Surface] = {"service": service_write, "a2a": a2a_write, "mcp": mcp_write}
 PLANS: dict[str, Surface] = {"service": service_plan, "a2a": a2a_plan, "mcp": mcp_plan}
 

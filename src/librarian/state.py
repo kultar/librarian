@@ -75,6 +75,20 @@ uploads = Table(
     Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
 )
 
+# Links to one raw download each (`librarian.links`). A link's token is not kept, only
+# its SHA-256, which is what a link is found by; `id` is what the audit trail calls it.
+# `data` is who asked and for what: it is emptied when the link is used or past its time.
+links = Table(
+    "librarian_links",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column("token_sha256", String(64), nullable=False, unique=True),
+    Column("agent", String(200), nullable=False, index=True),
+    Column("data", Text, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Column("used_at", DateTime(timezone=True)),
+)
+
 audit_events = Table(
     "audit_events",
     metadata,
@@ -266,6 +280,74 @@ class StateStore:
     async def drop_uploads(self, before: datetime) -> int:
         async with self.engine.begin() as conn:
             result = await conn.execute(delete(uploads).where(uploads.c.expires_at <= before))
+            return result.rowcount or 0
+
+    # -- links --------------------------------------------------------------------
+
+    async def save_link(
+        self, link_id: str, token_sha256: str, agent: str, data: str, expires_at: datetime
+    ) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                insert(links).values(
+                    id=link_id,
+                    token_sha256=token_sha256,
+                    agent=agent,
+                    data=data,
+                    expires_at=expires_at,
+                )
+            )
+
+    async def find_link(self, token_sha256: str) -> tuple[str, datetime, datetime | None] | None:
+        """What a link stands for, until when it is good, and when it was used."""
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(links.c.data, links.c.expires_at, links.c.used_at).where(
+                        links.c.token_sha256 == token_sha256
+                    )
+                )
+            ).first()
+        if row is None:
+            return None
+        return row[0], _aware(row[1]), None if row[2] is None else _aware(row[2])
+
+    async def use_link(self, token_sha256: str, now: datetime) -> bool:
+        """Use a link up, unless it is used or past its time. True for the one call that
+        did: of two replicas asked at the same moment, one. What it stood for goes."""
+        async with self.engine.begin() as conn:
+            result = await conn.execute(
+                update(links)
+                .where(links.c.token_sha256 == token_sha256)
+                .where(links.c.used_at.is_(None))
+                .where(links.c.expires_at > now)
+                .values(used_at=now, data="")
+            )
+            return result.rowcount == 1
+
+    async def live_links(self, agent: str, now: datetime) -> int:
+        """How many links of this agent can still be collected."""
+        async with self.engine.connect() as conn:
+            result = await conn.execute(
+                select(func.count())
+                .select_from(links)
+                .where(links.c.agent == agent)
+                .where(links.c.used_at.is_(None))
+                .where(links.c.expires_at > now)
+            )
+            return int(result.scalar_one())
+
+    async def drop_links(self, now: datetime, forgotten: datetime) -> int:
+        """Empty the links whose time is over, and drop those whose time was over by
+        `forgotten`. Returns how many were dropped."""
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                update(links)
+                .where(links.c.expires_at <= now)
+                .where(links.c.data != "")
+                .values(data="")
+            )
+            result = await conn.execute(delete(links).where(links.c.expires_at <= forgotten))
             return result.rowcount or 0
 
     # -- generic documents (write approvals, grants) ---------------------------------

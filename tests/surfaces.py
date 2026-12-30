@@ -3,6 +3,7 @@
 Each helper runs one read or one approved write through a real protocol stack (the A2A
 client against the app, the MCP client against a served app) and reports what the agent
 ended up with in one common shape, so a test can make the same claims on every surface.
+One read comes back another way: as bytes, to whoever holds a link the agent asked for.
 """
 
 from __future__ import annotations
@@ -197,6 +198,31 @@ async def a2a_task(librarian: Librarian, base: str, task_id: str) -> Reply:
             client_config=ClientConfig(httpx_client=http, streaming=False),
         )
         return _a2a_reply(await client.get_task(GetTaskRequest(id=task_id)))
+
+
+# -- a link ---------------------------------------------------------------------------
+
+
+async def link_read(librarian: Librarian, **more: Any) -> Reply:
+    """A read whose answer is collected by link: the agent's own code asks for the link
+    over plain HTTP, and code that holds no key collects the API's answer as bytes."""
+    allow_writes(librarian)
+    librarian.settings.files.link_minutes = 5
+    app = create_app(librarian, caller_keys=KEYS)
+    app.state.caller_keys.update(KEYS)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url=librarian.settings.public_url, timeout=20
+    ) as http:
+        asked = await http.post(
+            "/v1/links", json={**READ, **more}, headers={"Authorization": "Bearer key-a"}
+        )
+        if asked.status_code != 201:
+            return Reply("failed", str(asked.json()["error"]), None, asked.text)
+        got = await http.get(asked.json()["link"])
+    if "x-librarian-url" in got.headers:  # the API's own answer, whatever its status
+        return Reply("completed", "", None, got.text)
+    told = got.json()
+    return Reply("failed", str(told.get("error") or told.get("message")), None, got.text)
 
 
 # -- served for real ------------------------------------------------------------------

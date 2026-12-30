@@ -10,6 +10,14 @@ agent's request: the same rules, limits, approvals and audit record.
     POST /v1/uploads   the bytes of one file  ->  {"upload": "<id>", "bytes": ..., "sha256": ...}
     POST /v1/plan      what `write_plan` takes, as JSON  ->  what `write_plan` answers
     POST /v1/raw       what `execute` takes, as JSON  ->  the API's answer as the bytes it came in
+    POST /v1/links     what `execute` takes, as JSON  ->  a link to that answer, good once
+
+One more route asks for no identity, because the link it is reached by is the permission:
+
+    GET  /v1/links/<token>   ->  what `/v1/raw` would answer the agent that asked for the link
+
+It is for code that must hold no identity of its own (`librarian.links`). The agent asks
+for a link to one read and hands it over; whoever holds it collects that answer once.
 
 Two things are there for the least of HTTP clients, busybox `wget`, which is what a small
 sandbox image has. It sends a file as a string, and stops at the file's first zero byte:
@@ -26,6 +34,7 @@ import base64
 import binascii
 import json
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
 
@@ -40,7 +49,8 @@ from librarian.audit import AuditEvent
 from librarian.calls import Caller, CallRequest
 from librarian.errors import LibrarianError
 from librarian.executor import PolicyDenied, via
-from librarian.mcp_server import write_answer
+from librarian.links import Link, LinkError
+from librarian.mcp_server import came_to, write_answer
 from librarian.server_state import CALLER_STATE_KEY
 from librarian.service import ConsentPending, CredentialPending, Librarian, WriteNotEnabled
 from librarian.uploads import UploadError
@@ -48,6 +58,7 @@ from librarian.uploads import UploadError
 log = logging.getLogger(__name__)
 
 FILES_PREFIX = "/v1/"
+LINK_PREFIX = FILES_PREFIX + "links/"
 MAX_PLAN_BYTES = 1_000_000
 # A raw download is held in memory from the API's first byte until the caller has its
 # last. So that this stays a known amount (about twice `files.download_max_bytes` for
@@ -109,6 +120,27 @@ class _Handed(Response):
 
 
 STATUS_HEADER = "X-Librarian-Http-Status"
+# Said with every answer of librarian's own to a link's collection, once the link is used.
+USED_UP = "used up: a link is good for one collection, whatever comes of it. Ask for a new one."
+_LINK = re.compile(re.escape(LINK_PREFIX) + r"[^\s\"?/]+")
+
+
+class _NoLinkTokens(logging.Filter):
+    """Keeps a link's token out of the server's access log, which writes down the path
+    of every request: the line says that a link was asked for, and not which."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = _LINK.sub(LINK_PREFIX + "[link]", record.msg)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                _LINK.sub(LINK_PREFIX + "[link]", arg) if isinstance(arg, str) else arg
+                for arg in record.args
+            )
+        return True
+
+
+_NO_LINK_TOKENS = _NoLinkTokens()
 
 
 def _refused(status: int, why: str) -> Response:
@@ -132,6 +164,20 @@ def _for_scripts(
     return answered
 
 
+def _for_one(
+    handler: Callable[[Request], Awaitable[Response]],
+) -> Callable[[Request], Awaitable[Response]]:
+    """What a link is answered with is for the one request that collected it: nothing
+    on the way (a proxy, a browser) may keep the answer to hand it out again."""
+
+    async def answered(request: Request) -> Response:
+        response = await handler(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    return answered
+
+
 def _caller(request: Request) -> Caller | None:
     caller = request.scope.get(CALLER_STATE_KEY)
     return caller if isinstance(caller, Caller) else None
@@ -150,8 +196,20 @@ async def _body(request: Request, limit: int) -> bytes | None:
     return bytes(data)
 
 
+def _used_up(answer: Response) -> tuple[Response, str]:
+    """An answer of librarian's own to a link's collection, with it said that the link
+    is used up; and the reason the answer gives, for the record."""
+    told: dict[str, Any] = json.loads(bytes(answer.body))
+    again = JSONResponse({**told, "link": USED_UP}, status_code=answer.status_code)
+    for name, value in answer.headers.items():
+        if name not in ("content-length", "content-type"):
+            again.headers[name] = value
+    return again, str(told.get("error") or told.get("message") or "")
+
+
 def file_routes(librarian: Librarian) -> list[Route]:
     places = asyncio.Semaphore(RAW_AT_ONCE)
+    logging.getLogger("uvicorn.access").addFilter(_NO_LINK_TOKENS)
 
     async def upload(request: Request) -> Response:
         caller = _caller(request)
@@ -255,6 +313,14 @@ def file_routes(librarian: Librarian) -> list[Route]:
             return _refused(401, "unauthorized")
         if librarian.settings.files.download_max_bytes <= 0:
             return _refused(404, "raw downloads are switched off here (files.download_max_bytes)")
+        wanted = await asked_for(request)
+        if isinstance(wanted, Response):
+            return wanted
+        return await passed_on(wanted, caller)
+
+    async def asked_for(request: Request) -> CallRequest | Response:
+        """The read a request asks for, as `/v1/raw` and `/v1/links` take it; or the
+        answer that says why it is not one."""
         asked = await _body(request, MAX_PLAN_BYTES)
         if asked is None:
             return _refused(413, "the request is too large for what `execute` takes")
@@ -273,6 +339,16 @@ def file_routes(librarian: Librarian) -> list[Route]:
                 "`select`, `max_pages`, `lines` and `find` do not apply here: a raw download "
                 "is one answer, as it came. Use `execute` for an answer to read.",
             )
+        return wanted
+
+    async def passed_on(
+        wanted: CallRequest,
+        caller: Caller,
+        claim: Callable[[], Awaitable[None]] | None = None,
+    ) -> Response:
+        """Run this read as this caller and pass its answer on, in one of the places
+        there are. `claim` is run once a place is had and before anything is sent: a
+        link is used up there, and what it refuses with is the answer."""
         try:
             async with asyncio.timeout(RAW_WAIT_SECONDS):
                 await places.acquire()
@@ -284,6 +360,8 @@ def file_routes(librarian: Librarian) -> list[Route]:
             )
         held = True
         try:
+            if claim is not None:
+                await claim()
             got = await librarian.download(wanted, caller)
             answer = _Handed(
                 got.data,
@@ -307,14 +385,125 @@ def file_routes(librarian: Librarian) -> list[Route]:
             )
         except PolicyDenied as exc:
             return _refused(403, f"refused: {exc.reason}")
+        except LinkError as exc:  # the link was used a moment ago, or its time is over
+            return _refused(exc.status, str(exc))
         except LibrarianError as exc:  # the API gave no answer, or downloads are off
             return _refused(502, str(exc))
         finally:
             if held:
                 places.release()
 
+    async def link(request: Request) -> Response:
+        """Make a link to one read: whoever holds it collects that read's answer once,
+        as `/v1/raw` would give it to the caller that asks here."""
+        caller = _caller(request)
+        if caller is None:
+            return _refused(401, "unauthorized")
+        off = librarian.no_links()
+        if off:
+            return _refused(404, off)
+        wanted = await asked_for(request)
+        if isinstance(wanted, Response):
+            return wanted
+        address = came_to(request, librarian)
+        if address is None:
+            return _refused(
+                400,
+                "a link starts with the address this request came to, and that one cannot "
+                "be repeated: reach librarian by a host name, and a port where it has one",
+            )
+        try:
+            token, made = await librarian.link(wanted, caller)
+        except PolicyDenied as exc:
+            return _refused(403, f"refused: {exc.reason}")
+        except LinkError as exc:
+            return _refused(exc.status, str(exc))
+        until = made.expires_at.isoformat(timespec="seconds")
+        await librarian.audit.record(
+            AuditEvent(
+                event="link_made",
+                caller=caller.agent,
+                principal=caller.principal,
+                api=wanted.api,
+                operation=wanted.operation,
+                detail=f"good for one collection, until {until}",
+                extra={"link": made.id, "until": until, **via(caller)},
+            )
+        )
+        where = f"{address}{LINK_PREFIX}{token}"
+        return JSONResponse(
+            {
+                "link": where,
+                "expires_at": until,
+                "id": made.id,
+                "command": f"wget -q -O FILE '{where}'",
+                "or_with_curl": f"curl -fsS -o FILE '{where}'",
+            },
+            status_code=201,
+            # In headers too, for a script that has nothing to read JSON with.
+            headers={"X-Librarian-Link": where, "X-Librarian-Link-Until": until},
+        )
+
+    async def collect(request: Request) -> Response:
+        """Hand a link's download to whoever holds the link. Nobody is asked who they
+        are: the link is the permission, and the read is made as the caller that asked
+        for it, under that caller's rules and on its record."""
+        if request.method != "GET":  # a HEAD, which a route for GET takes too
+            return Response(status_code=405, headers={"Allow": "GET"})
+        off = librarian.no_links()
+        if off:
+            return _refused(404, off)
+        token = str(request.path_params["token"])
+        taken: list[Link] = []
+
+        async def claim() -> None:
+            taken.append(await librarian.links.take(token))
+
+        async def on_record(status: int, size: int | None, got: str = "") -> None:
+            """That the link was collected, on the record of the agent that asked for
+            it. Who collected it is not known, and nothing is said of them."""
+            made = taken[0]
+            await librarian.audit.record(
+                AuditEvent(
+                    event="link_collected",
+                    caller=made.caller.agent,
+                    principal=made.caller.principal,
+                    api=made.request.api,
+                    operation=made.request.operation,
+                    status_code=status,
+                    bytes=size,
+                    detail="collected by whoever held the link" + got,
+                    extra={"link": made.id, **via(made.caller)},
+                )
+            )
+
+        try:
+            asked = await librarian.links.known(token)
+        except LinkError as exc:
+            return _refused(exc.status, str(exc))
+        try:
+            answer = await passed_on(asked.request, asked.caller, claim)
+        except Exception:
+            if taken:  # used up all the same: the record says so, the log says why
+                await on_record(500, None, ", who got no download: librarian failed")
+            raise
+        if not taken:
+            return answer  # no place was free, or another collection got there first
+        if isinstance(answer, _Handed):
+            # Opened in a browser, a link is a file to keep and never a page: what an API
+            # answered must not run as a page of librarian's own address.
+            answer.headers["Content-Disposition"] = "attachment"
+            answer.headers["Content-Security-Policy"] = "sandbox"
+            await on_record(answer.status_code, len(answer.body))
+        else:
+            answer, why = _used_up(answer)
+            await on_record(answer.status_code, None, f", who got no download: {why}")
+        return answer
+
     return [
         Route("/v1/uploads", _for_scripts(upload), methods=["POST"]),
         Route("/v1/plan", _for_scripts(plan), methods=["POST"]),
         Route("/v1/raw", _for_scripts(raw), methods=["POST"]),
+        Route("/v1/links", _for_scripts(link), methods=["POST"]),
+        Route(LINK_PREFIX + "{token}", _for_scripts(_for_one(collect)), methods=["GET"]),
     ]

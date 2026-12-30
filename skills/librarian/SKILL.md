@@ -118,6 +118,17 @@ environment: where librarian is served, which is the address of this tool server
   it to `download.sh` as it is) and a `wget` command that does the same by itself
   (`download.command`), with the address to use where `LIBRARIAN_URL` is not set. A file you got
   this way you search and read with your own tools (`grep -n`, `sed -n '1180,1260p'`).
+- **A file for code that has no key.** Some code runs where it must not be you: a
+  sandbox that runs what nobody has reviewed cannot ask librarian for anything, and your
+  key does not go there. When it needs one file brought to it (a repository's archive at
+  one commit), `link.sh '<what execute takes, as JSON>'` prints a link to that one read,
+  and until when it is good. Hand the link over. There, `wget -q -O FILE "<link>"` gets the
+  API's answer as the bytes it came in, with no key. A link is good once and for some
+  minutes, and it is used up by its first collection whatever comes of it: when that
+  failed or came too late (HTTP 410), ask for a new link. Ask for one when the other side
+  is about to collect it, and only for what it needs: whoever holds the link gets the
+  answer. Where librarian says that links are switched off, there are none here: say so,
+  and never give that code your key instead.
 - **A repository on GitHub.** `github-snapshot.sh OWNER REPO REF DIR` puts the
   repository's files into `DIR`. Edit them there in place, then run
   `github-push.sh DIR BRANCH "MESSAGE"` (add `new` to create the branch). It uploads what

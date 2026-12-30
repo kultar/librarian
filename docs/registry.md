@@ -260,7 +260,8 @@ operations:
     redirect_hosts: [codeload.github.com]
 ```
 
-It only matters for a download by code (`POST /v1/raw`): there such a redirect is followed
+It only matters for a download by code (`POST /v1/raw`, or a link to one): there such a
+redirect is followed
 once, over HTTPS, without the credential and to a public address, and the bytes are passed
 on. A tool call (`execute`) is never sent on to another host, named or not, and without the
 name a raw download is refused with the host it was sent on to. On the console it is set

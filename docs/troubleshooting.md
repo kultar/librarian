@@ -297,7 +297,9 @@ exits 1 while anything is left to do.
 ## Files and sandboxes
 
 Code beside an agent moves files over `/v1/uploads`, `/v1/plan` and `/v1/raw`
-([Files, for code beside an agent](../README.md#files-for-code-beside-an-agent)).
+([Files, for code beside an agent](../README.md#files-for-code-beside-an-agent)), and
+hands one download to code that holds no key with a link from `/v1/links`
+([A link for one download](../README.md#a-link-for-one-download)).
 
 **A script gets "server returned error: HTTP/1.1 403 Forbidden" and nothing else.**
 That is busybox `wget`: it reads nothing of an answer that is not a success. Add
@@ -352,6 +354,43 @@ downloads are large or their callers slow.
 **`/v1/raw` answers 409 with `credential_pending`.**
 The API refused the key (HTTP 401) or has none yet, and the approvers were asked for one,
 as for a tool call. Run the script again once it is there.
+
+**"links are switched off here (files.link_minutes is 0)", with HTTP 404.**
+There are no links until a person sets `files.link_minutes` to the minutes a link is good
+for (1 to 60). They are off by default because a link hands a read to whoever holds it.
+"raw downloads are switched off here" on the same routes means `files.download_max_bytes`
+is `0`: a link is a raw download.
+
+**A link answers HTTP 410.**
+"this link was used already": a link is good for one collection, and the first one used it
+up whatever came of it, also one that was refused, or one made by a program that follows
+links before a person does (a chat that previews them). "this link's time was over at
+...": it was collected later than `files.link_minutes` after it was made. Either way the
+agent asks for a new link (`link.sh`, or `POST /v1/links`).
+
+**A link answers HTTP 404, "there is no such link".**
+The token is not one librarian made: the link was cut short or changed on the way (quote
+it in a shell: `wget -q -O FILE '<link>'`). Or its time was over more than an hour ago,
+after which a link is forgotten.
+
+**A link is collected and the file is empty, or `wget` says only "server returned error".**
+The download was refused, and `wget` does not show why. The link is used up, so collecting
+again answers 410. Why is on the Activity page: the row *Link collected* of that agent
+has the status, and librarian's reason where the refusal was its own (a rule, an answer
+larger than `files.download_max_bytes`). A status with no reason beside it is the API's
+own answer, passed on. To have a collector told, add `?status=200` to the
+link: the answer then comes as HTTP 200 with the reason in the body and the real status in
+`X-Librarian-Http-Status`.
+
+**HTTP 429, "... has 20 links waiting to be collected already".**
+An agent may have 20 links that were neither collected nor ran out. One is free again
+when it has been collected or its time is over: the agent is asking for links nobody
+collects, or `files.link_minutes` is longer than its work needs.
+
+**A link answers HTTP 401, or HTTP 405.**
+Only a GET collects a link, and only a GET is answered without a key. A HEAD or a POST
+(a link checker, `curl -I`) is not a collection, and uses nothing up. If a GET is answered
+401, the answer is not librarian's: something in front of it asks for a key of its own.
 
 **`github-push.sh` says "nothing changed", or sends files nobody edited.**
 It compares the folder with what `github-snapshot.sh` recorded in `.librarian/manifest`:

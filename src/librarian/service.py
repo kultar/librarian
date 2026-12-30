@@ -86,6 +86,7 @@ from librarian.finddocs import (
     trust_of,
 )
 from librarian.github_app import GitHubAppAuth
+from librarian.links import Link, LinkError, Links
 from librarian.notifiers import SlackNotifier, WebhookNotifier
 from librarian.oauth import ConsentBroker, ConsentRequest, ConsentState
 from librarian.observations import Finding, Observations
@@ -470,6 +471,7 @@ class Librarian:
             keep=timedelta(minutes=files.upload_keep_minutes),
             kept_bytes=files.upload_kept_bytes,
         )
+        self.links = Links(self.state)
         self.reviews = ReviewBroker(
             self.notifier,
             self.audit,
@@ -640,6 +642,27 @@ class Librarian:
                 raise ConsentPending(consent) from missing
             pending = await self.broker.open(missing.entry, caller, missing.reason)
             raise CredentialPending(pending) from missing
+
+    def no_links(self) -> str | None:
+        """Why there are no links to a raw download here, where there are none."""
+        files = self.settings.files
+        if files.download_max_bytes <= 0:
+            return "raw downloads are switched off here (files.download_max_bytes)"
+        if files.link_minutes <= 0:
+            return "links are switched off here (files.link_minutes is 0)"
+        return None
+
+    async def link(self, request: CallRequest, caller: Caller) -> tuple[str, Link]:
+        """A link to one raw download (`/v1/links`): whoever holds it collects the
+        answer of this read once, with no key, and the read is then made as `caller`.
+        What can be known before a read is sent is checked now: that it is one this
+        caller may make. Returns the link's token and what is kept of the link."""
+        off = self.no_links()
+        if off:
+            raise LinkError(off, 404)
+        await self.executor.check_read(request, caller)
+        keep = timedelta(minutes=self.settings.files.link_minutes)
+        return await self.links.make(request, caller, keep)
 
     async def fetch(
         self,

@@ -111,3 +111,29 @@ async def test_inbound_trace_context_continues_through_the_librarian(
         span = spans[name]
         assert span.context is not None and client.context is not None
         assert span.context.trace_id == client.context.trace_id, name
+
+
+async def test_a_links_token_is_in_no_span(librarian: Librarian, router: Router) -> None:
+    """A request's span holds the address it came to, and a link's address is the link.
+    So the collection of a link is not traced as a request; the read it makes is."""
+    router.add("GET", f"{BASE}/v1/me", lambda r: httpx.Response(200, json={"login": "a"}))
+    librarian.settings.files.link_minutes = 5
+    app = create_app(librarian, caller_keys=KEYS)
+    app.state.caller_keys.update(KEYS)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=asgi_middleware(app)),
+        base_url=librarian.settings.public_url,
+    ) as http:
+        made = await http.post(
+            "/v1/links",
+            json={"api": "tracker", "operation": "whoami"},
+            headers={"Authorization": "Bearer key-a"},
+        )
+        link = made.json()["link"]
+        assert (await http.get(link)).json() == {"login": "a"}
+    spans = _SPANS.get_finished_spans()
+    assert "librarian.download" in {span.name for span in spans}
+    traced = "".join(span.to_json() for span in spans)
+    assert "/v1/links" in traced  # asking for the link is a request like any other
+    token = link.rsplit("/", 1)[1]
+    assert token not in traced and token[:12] not in traced

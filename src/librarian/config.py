@@ -154,6 +154,10 @@ class FileSettings(BaseModel):
     # The largest answer `/v1/raw` passes on, in bytes; it is held in memory meanwhile.
     # 0 switches raw downloads off.
     download_max_bytes: int = Field(default=50_000_000, ge=0)
+    # How many minutes a link to one raw download is good for (`/v1/links`). Whoever holds
+    # the link collects that one answer, once, with no key: so a person switches this on.
+    # 0 (the default): no links.
+    link_minutes: int = Field(default=0, ge=0, le=60)
 
 
 class WriteSettings(BaseModel):

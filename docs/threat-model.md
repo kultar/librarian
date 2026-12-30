@@ -206,7 +206,8 @@ high-value target. This document lists what we defend against, how, and what is 
   (file store: `0600` files, path traversal rejected).
 - Credentials are only attached to requests for the entry's own origin; off-origin redirects are
   never followed, so a compromised API can't bounce the token elsewhere.
-- The one redirect that is followed elsewhere is a download's (`/v1/raw`), to a host a
+- The one redirect that is followed elsewhere is a download's (`/v1/raw`, or a link to
+  one), to a host a
   person named for that operation (`redirect_hosts`): once, over HTTPS on the usual port,
   with no credential and no header of the call. Bytes cannot be cleaned of a secret, so a
   raw answer that holds the credential it was asked with is refused whole. A redirect's
@@ -246,7 +247,7 @@ high-value target. This document lists what we defend against, how, and what is 
   link-local, and DNS pinning still applies. A pattern can't be a bare `*`.
 - A download's redirect to another host (`redirect_hosts`) is held to public addresses
   with the same pinning, also for a verified entry: naming a host vouches for the name, not
-  for where it resolves. It is followed for `/v1/raw` only, and never further.
+  for where it resolves. It is followed for a raw download only, and never further.
 - Internal APIs belong in human-reviewed `verified` entries; keep `allow_private_networks` off
   and list only the domains you mean in `internal_hosts`. The review page and the audit log say
   when an entry was learned under such a pattern.
@@ -351,6 +352,12 @@ audited; and the operator, through the database, the config and the registry dir
   any read; uploads are held to the amount an agent may have kept. **Residual risk:**
   uploads are kept in the database; size it for `files.upload_kept_bytes` times the agents
   that use them, or lower the setting.
+  A link to a download is bounded the same way: an agent has at most 20 waiting to be
+  collected, what one stands for is at most the megabyte `/v1/raw` takes as a request, and
+  that is dropped when the link is used or its time is over (the link itself an hour
+  later). Its collection waits for one of the two places like any download. A request
+  with a token nobody made costs one lookup by key: it takes no place, reaches no API
+  and writes nothing to the audit trail, so a caller without a key cannot fill it.
 - **A write always ends.** Once a replica has taken an approved write to send it, its approval
   reaches a final state whatever happens: the API's answer, "not sent", "may have reached the
   API", or, if the replica stopped in the middle, "interrupted" (closed after fifteen minutes,
@@ -361,17 +368,60 @@ audited; and the operator, through the database, the config and the registry dir
   error".
 - These are tested as a whole: `tests/hostile.py` is a fake API with every misbehaviour we
   know of, and each one runs through every way an agent reaches librarian (the service, A2A,
-  MCP), for a read and for an approved write, with the same three claims checked each time:
+  MCP, and for a read the collection of a link), for a read and for an approved write, with
+  the same three claims checked each time:
   the agent is told something it can act on, no credential leaves, and a write ends.
 
 ### T8. Caller impersonation
 - Per-agent bearer keys, compared in constant time.
-- The plain HTTP routes for code beside an agent (`/v1/uploads`, `/v1/plan`, `/v1/raw`) are
+- The plain HTTP routes for code beside an agent (`/v1/uploads`, `/v1/plan`, `/v1/raw`, and
+  asking for a link at `/v1/links`) are
   behind the same check as the tools: the agent's key or its platform's token, and a
   person's token where one is sent. A script has no identity of its own and gets nothing
   the agent's tool calls would not. On Agent Substrate that token is minted by the gateway
   for the actor the request comes from: code in a sandbox can send any header, and cannot
   choose whose token replaces it.
+- **A link to one download** (`GET /v1/links/<token>`) is the one thing answered without a
+  caller: a bearer capability, and the only one an agent can hand on. It is off unless a
+  person sets `files.link_minutes`, because it widens who receives a read: from the agent
+  to whoever holds the link.
+  - *What its holder gets:* the answer of the one read the agent named when it asked, as
+    `/v1/raw` would give it to that agent, once. Not another read, not that read a second
+    time, not a write, no key and no token: there is nothing in a link to change, and
+    nothing its holder can ask librarian for with it. A header the request carries (a key,
+    a platform's token, a person's token) is not looked at, so a link gives its holder
+    neither more nor less for being someone.
+  - *Whose read it is:* the asking agent's. Asking is refused where the read would be (the
+    same policy check, before anything is sent). The read is checked again in full when
+    the link is collected, under the agent's allowlist and limits as they were when it
+    asked and the registry as it is then, counted against the agent's rate limit, sent
+    with the credential librarian holds (where the API acts as a person: the sign-in of
+    the person the agent was acting for when it asked), and recorded as the agent's
+    (`link_made`, the read, `link_collected`). The collector is not known and the record
+    makes nothing up.
+  - *Once:* using a link up is one conditional update in the database, so of two
+    collections at the same moment, on one replica or two, one gets the download and the
+    other HTTP 410. A link is used up whatever comes of the read. After
+    `files.link_minutes` (60 at most) it is refused whether or not it was used.
+  - *The token* is 32 random bytes, told to the asking agent once. librarian keeps its
+    SHA-256 and looks a link up by that; a database or a backup that leaks holds nothing
+    a link can be collected with. The audit trail and the console name a link by an id
+    of its own, and no refusal repeats the token. A link's address holds the token, so
+    librarian's access log writes `/v1/links/[link]` and the collection is not traced as
+    a request.
+  - *In a browser* the answer is a file to save (`Content-Disposition: attachment`,
+    `Content-Security-Policy: sandbox`, `nosniff`): what an API answered does not run as a
+    page of the address that may also serve the console. And every answer to a link says
+    `Cache-Control: no-store`, so that a proxy on the way does not keep the download and
+    hand it out a second time.
+  - **Residual risks:** a link is as good as its token to whoever sees it. A gateway or an
+    ingress in front of librarian sees and may log the address; a program that follows
+    links (a chat that previews them, a scanner) uses the link up and is handed the
+    answer. And the agent decides whom to hand it to: an agent that was talked into it can
+    give one read of something it may read to someone who should not have it, as it could
+    by pasting the answer. What bounds that is what the agent may read (its allowlist and
+    limits), the minutes, the one use, and the record of every link that was made. Leave
+    links off where no code needs them.
 - Per-agent API allowlists (glob patterns) are enforced by the policy engine and also hide
   disallowed APIs from discovery (`capabilities`, planner tools). Onboarding and writes are
   separate per-agent permissions.
