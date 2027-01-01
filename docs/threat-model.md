@@ -414,6 +414,38 @@ audited; and the operator, through the database, the config and the registry dir
     page of the address that may also serve the console. And every answer to a link says
     `Cache-Control: no-store`, so that a proxy on the way does not keep the download and
     hand it out a second time.
+- **A feed of one API** (`GET /v1/feeds/<token>/<path>`) is the other thing answered
+  without a caller, and it is wider than a link: not one read once, but an API's reads
+  for a while. It exists because a package manager cannot restore from a registry
+  through one download. It is off unless a person sets `files.feed_minutes`, and made
+  only for the APIs a person lists in `files.feed_apis`.
+  - *What its holder gets:* any read the API's registry entry holds (a GET whose access
+    is `read`), as often as it asks, until the feed's time is over (120 minutes at
+    most). Not a write, not a read the entry does not hold, not another API, no key and
+    no token. So the boundary of a feed is its entry: an entry named for feeds should
+    hold a registry's few reads and nothing else. An entry with a read written as
+    widely as "any path" makes a feed that reaches any path of that host by GET, and a
+    whole platform's API made a feed would hand its holder everything the agent may
+    read there. That is why the list is a person's to write, and empty by default.
+  - *Whose reads they are:* the asking agent's, each checked in full when it is made:
+    the agent's allowlist and limits as they were when it asked, the registry as it is
+    then, the agent's rate limit, the credential librarian holds. Each is on the agent's
+    record as a read of its own, after `feed_made`. The holder is not known.
+  - *What the holder can send:* a path and a query. The path is matched against the
+    entry's operations and what it leaves to a parameter is decoded once and checked as
+    any argument is; of the query only what the operation has as a parameter is passed
+    on; none of the request's headers reaches the API, so a key or a token the holder
+    brings goes nowhere. The request is built from the entry's own address.
+  - *What comes back:* the API's answer, with the API's own address replaced by the
+    feed's where it is text a client reads addresses out of, so that the client's next
+    request comes back here. A download the API sends on to another host is followed
+    only to the hosts the operation names, without the credential, as for any raw
+    download. An answer that holds the credential is refused, as everywhere.
+  - *The token* is kept as a link's is: its SHA-256 only, out of the audit trail, the
+    access log (`/v1/feeds/[feed]/...`) and the traces. Because a feed is good many
+    times, whoever learns its address within its time can read what it reaches: hand it
+    only to the place that needs it, and keep `files.feed_minutes` near what a restore
+    takes.
   - **Residual risks:** a link is as good as its token to whoever sees it. A gateway or an
     ingress in front of librarian sees and may log the address; a program that follows
     links (a chat that previews them, a scanner) uses the link up and is handed the

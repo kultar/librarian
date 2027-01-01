@@ -387,6 +387,30 @@ An agent may have 20 links that were neither collected nor ran out. One is free 
 when it has been collected or its time is over: the agent is asking for links nobody
 collects, or `files.link_minutes` is longer than its work needs.
 
+**"feeds are switched off here (files.feed_minutes is 0)", or "no feed is made for ...".**
+There are no feeds until a person sets `files.feed_minutes` (1 to 120), and a feed is
+made only for an API listed in `files.feed_apis`, by the id of its registry entry. Both
+are off by default because a feed hands an API's reads to whoever holds it.
+
+**Through a feed: HTTP 404, "... has no read at this address that librarian knows of".**
+A feed passes on the reads its API's entry holds and nothing else. The client asked for a
+path that fits none of the entry's operations (a GET whose access is `read`): add the
+operation to the entry, with its path as the registry's client sends it. HTTP 403 with
+"refused:" is the agent's own rules, as for any read of that agent. HTTP 429 or "rate
+limit" in the middle of a restore: the client's requests counted against the agent's
+`rate_limit_per_minute`; raise it, or restore again once the minute is over.
+
+**A package manager reads the index through a feed and then goes to the API itself.**
+The index named an address the feed did not replace. A feed replaces the API's own
+address (the entry's `base_url`) in JSON, XML and text up to 5 MB: where the registry
+names another host for its packages, that host needs an entry and a feed of its own, or,
+where it is only sent on to for the download, the operation has to name it as a host a
+download may come from.
+
+**A feed answers HTTP 410.**
+Its time is over ("this feed's time was over at ..."), or its API was taken out of
+`files.feed_apis`. The agent asks for a new one (`feed.sh`, or `POST /v1/feeds`).
+
 **A link answers HTTP 401, or HTTP 405.**
 Only a GET collects a link, and only a GET is answered without a key. A HEAD or a POST
 (a link checker, `curl -I`) is not a collection, and uses nothing up. If a GET is answered

@@ -158,6 +158,15 @@ class FileSettings(BaseModel):
     # the link collects that one answer, once, with no key: so a person switches this on.
     # 0 (the default): no links.
     link_minutes: int = Field(default=0, ge=0, le=60)
+    # How many minutes a feed is good for (`/v1/feeds`): an address that stands in for one
+    # API, through which whoever holds it makes that API's reads, as often as it likes
+    # and with no key. For a package manager in a sandbox, which asks a registry many
+    # things. 0 (the default): no feeds.
+    feed_minutes: int = Field(default=0, ge=0, le=120)
+    # The APIs a feed may be made for, by the id of their registry entry. A feed opens
+    # every read such an entry holds to whoever holds the feed, so name only entries that
+    # are a feed and nothing else (a package registry), never a whole platform's API.
+    feed_apis: list[str] = Field(default_factory=list[str], max_length=20)
 
 
 class WriteSettings(BaseModel):

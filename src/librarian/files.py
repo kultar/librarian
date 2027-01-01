@@ -12,12 +12,19 @@ agent's request: the same rules, limits, approvals and audit record.
     POST /v1/raw       what `execute` takes, as JSON  ->  the API's answer as the bytes it came in
     POST /v1/links     what `execute` takes, as JSON  ->  a link to that answer, good once
 
-One more route asks for no identity, because the link it is reached by is the permission:
+    POST /v1/feeds     {"api": ...}  ->  an address that stands in for that API, for minutes
+
+Two more routes ask for no identity, because the address they are reached by is the
+permission:
 
     GET  /v1/links/<token>   ->  what `/v1/raw` would answer the agent that asked for the link
+    GET  /v1/feeds/<token>/<a path of the API>   ->  what the API answers to that read
 
-It is for code that must hold no identity of its own (`librarian.links`). The agent asks
-for a link to one read and hands it over; whoever holds it collects that answer once.
+They are for code that must hold no identity of its own. The agent asks for a link to one
+read and hands it over; whoever holds it collects that answer once (`librarian.links`).
+Or, for code that has to ask one API many things, as a package manager asks a registry,
+it asks for a feed of that API: whoever holds it makes the API's reads through it until
+its time is over (`librarian.feeds`).
 
 Two things are there for the least of HTTP clients, busybox `wget`, which is what a small
 sandbox image has. It sends a file as a string, and stops at the file's first zero byte:
@@ -37,6 +44,7 @@ import logging
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
+from urllib.parse import quote
 
 from pydantic import ValidationError
 from starlette.requests import Request
@@ -48,7 +56,8 @@ from librarian import plans
 from librarian.audit import AuditEvent
 from librarian.calls import Caller, CallRequest
 from librarian.errors import LibrarianError
-from librarian.executor import PolicyDenied, via
+from librarian.executor import Download, PolicyDenied, via
+from librarian.feeds import FeedError
 from librarian.links import Link, LinkError
 from librarian.mcp_server import came_to, write_answer
 from librarian.server_state import CALLER_STATE_KEY
@@ -59,6 +68,15 @@ log = logging.getLogger(__name__)
 
 FILES_PREFIX = "/v1/"
 LINK_PREFIX = FILES_PREFIX + "links/"
+FEED_PREFIX = FILES_PREFIX + "feeds/"
+# An answer that comes through a feed has the API's own address replaced by the feed's,
+# where it is text that a client reads addresses out of, and no longer than this. A
+# package is passed on as it came.
+FEED_REWRITE_BYTES = 5_000_000
+_ADDRESSES_IN = ("json", "xml", "text/")
+# A feed's reads have places of their own, so that a package manager's many small
+# requests do not hold up the download of an archive by link, nor the other way round.
+FEED_AT_ONCE = 4
 MAX_PLAN_BYTES = 1_000_000
 # A raw download is held in memory from the API's first byte until the caller has its
 # last. So that this stays a known amount (about twice `files.download_max_bytes` for
@@ -123,19 +141,24 @@ STATUS_HEADER = "X-Librarian-Http-Status"
 # Said with every answer of librarian's own to a link's collection, once the link is used.
 USED_UP = "used up: a link is good for one collection, whatever comes of it. Ask for a new one."
 _LINK = re.compile(re.escape(LINK_PREFIX) + r"[^\s\"?/]+")
+_FEED = re.compile(re.escape(FEED_PREFIX) + r"[^\s\"?/]+")
+
+
+def _no_tokens(said: str) -> str:
+    return _FEED.sub(FEED_PREFIX + "[feed]", _LINK.sub(LINK_PREFIX + "[link]", said))
 
 
 class _NoLinkTokens(logging.Filter):
-    """Keeps a link's token out of the server's access log, which writes down the path
-    of every request: the line says that a link was asked for, and not which."""
+    """Keeps the token of a link or a feed out of the server's access log, which writes
+    down the path of every request: the line says that a link was asked for, or what
+    was read through a feed, and not which link or which feed."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = _LINK.sub(LINK_PREFIX + "[link]", record.msg)
+            record.msg = _no_tokens(record.msg)
         if isinstance(record.args, tuple):
             record.args = tuple(
-                _LINK.sub(LINK_PREFIX + "[link]", arg) if isinstance(arg, str) else arg
-                for arg in record.args
+                _no_tokens(arg) if isinstance(arg, str) else arg for arg in record.args
             )
         return True
 
@@ -209,6 +232,7 @@ def _used_up(answer: Response) -> tuple[Response, str]:
 
 def file_routes(librarian: Librarian) -> list[Route]:
     places = asyncio.Semaphore(RAW_AT_ONCE)
+    feed_places = asyncio.Semaphore(FEED_AT_ONCE)
     logging.getLogger("uvicorn.access").addFilter(_NO_LINK_TOKENS)
 
     async def upload(request: Request) -> Response:
@@ -345,16 +369,21 @@ def file_routes(librarian: Librarian) -> list[Route]:
         wanted: CallRequest,
         caller: Caller,
         claim: Callable[[], Awaitable[None]] | None = None,
+        *,
+        among: asyncio.Semaphore = places,
+        told: Callable[[Download], bytes] | None = None,
     ) -> Response:
         """Run this read as this caller and pass its answer on, in one of the places
-        there are. `claim` is run once a place is had and before anything is sent: a
-        link is used up there, and what it refuses with is the answer."""
+        there are (`among`). `claim` is run once a place is had and before anything is
+        sent: a link is used up there, and what it refuses with is the answer. `told`
+        makes what is passed on of the API's answer, where that is not the answer as it
+        came."""
         try:
             async with asyncio.timeout(RAW_WAIT_SECONDS):
-                await places.acquire()
+                await among.acquire()
         except TimeoutError:
             return JSONResponse(
-                {"error": f"{RAW_AT_ONCE} downloads are being passed on already: try again"},
+                {"error": "as many downloads are being passed on as there are places: try again"},
                 status_code=503,
                 headers={"Retry-After": "10"},
             )
@@ -364,8 +393,8 @@ def file_routes(librarian: Librarian) -> list[Route]:
                 await claim()
             got = await librarian.download(wanted, caller)
             answer = _Handed(
-                got.data,
-                done=places.release,
+                got.data if told is None else told(got),
+                done=among.release,
                 status_code=got.status_code,
                 media_type=got.content_type or "application/octet-stream",
                 # Only an answer that is the API's has this header: a status without it
@@ -391,7 +420,7 @@ def file_routes(librarian: Librarian) -> list[Route]:
             return _refused(502, str(exc))
         finally:
             if held:
-                places.release()
+                among.release()
 
     async def link(request: Request) -> Response:
         """Make a link to one read: whoever holds it collects that read's answer once,
@@ -500,10 +529,120 @@ def file_routes(librarian: Librarian) -> list[Route]:
             await on_record(answer.status_code, None, f", who got no download: {why}")
         return answer
 
+    async def feed(request: Request) -> Response:
+        """Open a feed of one API: whoever holds its address makes that API's reads
+        through it until its time is over, each as the caller that asks here."""
+        caller = _caller(request)
+        if caller is None:
+            return _refused(401, "unauthorized")
+        off = librarian.no_feeds()
+        if off:
+            return _refused(404, off)
+        asked = await _body(request, MAX_PLAN_BYTES)
+        try:
+            payload: Any = json.loads(asked or b"")
+        except ValueError:
+            payload = None
+        api = cast(dict[str, Any], payload).get("api") if isinstance(payload, dict) else None
+        if not isinstance(api, str) or not api or len(cast(dict[str, Any], payload)) != 1:
+            return _refused(400, 'send the API to open a feed of, as JSON: {"api": "<its id>"}')
+        address = came_to(request, librarian)
+        if address is None:
+            return _refused(
+                400,
+                "a feed starts with the address this request came to, and that one cannot "
+                "be repeated: reach librarian by a host name, and a port where it has one",
+            )
+        try:
+            token, made, entry = await librarian.feed(api, caller)
+        except PolicyDenied as exc:
+            return _refused(403, f"refused: {exc.reason}")
+        except FeedError as exc:
+            return _refused(exc.status, str(exc))
+        until = made.expires_at.isoformat(timespec="seconds")
+        await librarian.audit.record(
+            AuditEvent(
+                event="feed_made",
+                caller=caller.agent,
+                principal=caller.principal,
+                api=api,
+                detail=f"good for this API's reads, until {until}",
+                extra={"feed": made.id, "until": until, **via(caller)},
+            )
+        )
+        where = f"{address}{FEED_PREFIX}{token}"
+        return JSONResponse(
+            {
+                "feed": where,
+                "expires_at": until,
+                "id": made.id,
+                "api": api,
+                # What a client is to be told in the API's place: an address under the
+                # API's own is the same address under the feed's.
+                "stands_in_for": entry.base_url,
+            },
+            status_code=201,
+            # In headers too, for a script that has nothing to read JSON with.
+            headers={
+                "X-Librarian-Feed": where,
+                "X-Librarian-Feed-Until": until,
+                "X-Librarian-Feed-For": entry.base_url,
+            },
+        )
+
+    async def through(request: Request) -> Response:
+        """Pass one read of a feed's API on to whoever holds the feed. Nobody is asked
+        who they are: the feed is the permission, and the read is made as the caller that
+        asked for it, under that caller's rules and on its record, as any read of its
+        own is."""
+        if request.method != "GET":  # a HEAD, which a route for GET takes too
+            return Response(status_code=405, headers={"Allow": "GET"})
+        off = librarian.no_feeds()
+        if off:
+            return _refused(404, off)
+        token = str(request.path_params["token"])
+        # The path as it was sent, so that what an operation leaves to a parameter is
+        # decoded once and a slash that was sent encoded stays inside its part.
+        sent = request.scope.get("raw_path")
+        whole = sent.decode("latin-1") if isinstance(sent, bytes) else quote(request.url.path)
+        parts = whole.split("?", 1)[0].split("/", 4)
+        try:
+            opened = await librarian.feeds.known(token)
+            wanted, entry = await librarian.feed_read(
+                opened, "/" + (parts[4] if len(parts) == 5 else ""), request.query_params
+            )
+        except FeedError as exc:
+            return _refused(exc.status, str(exc))
+        address = came_to(request, librarian)
+
+        def told(got: Download) -> bytes:
+            """The API's answer, with the API's own address replaced by this feed's
+            where a client reads addresses out of it: so a registry's index leads here."""
+            kind = got.content_type.lower()
+            if (
+                address is None
+                or len(got.data) > FEED_REWRITE_BYTES
+                or not any(mark in kind for mark in _ADDRESSES_IN)
+            ):
+                return got.data
+            mine = f"{address}{FEED_PREFIX}{token}"
+            return got.data.replace(entry.base_url.encode(), mine.encode())
+
+        answer = await passed_on(wanted, opened.caller, among=feed_places, told=told)
+        if isinstance(answer, _Handed):
+            # As with a link: what an API answered must never run as a page of
+            # librarian's own address.
+            answer.headers["Content-Security-Policy"] = "sandbox"
+            # Where the answer was read from is the API's address and holds no token:
+            # what is left out is the feed's own, which a header would repeat.
+        return answer
+
     return [
         Route("/v1/uploads", _for_scripts(upload), methods=["POST"]),
         Route("/v1/plan", _for_scripts(plan), methods=["POST"]),
         Route("/v1/raw", _for_scripts(raw), methods=["POST"]),
         Route("/v1/links", _for_scripts(link), methods=["POST"]),
         Route(LINK_PREFIX + "{token}", _for_scripts(_for_one(collect)), methods=["GET"]),
+        Route("/v1/feeds", _for_scripts(feed), methods=["POST"]),
+        Route(FEED_PREFIX + "{token}/{rest:path}", _for_one(through), methods=["GET"]),
     ]

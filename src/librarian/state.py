@@ -89,6 +89,19 @@ links = Table(
     Column("used_at", DateTime(timezone=True)),
 )
 
+# Feeds: one API's reads for a while each (`librarian.feeds`). As with a link, the token
+# is not kept, only its SHA-256; `data` is who asked and for which API, emptied when the
+# feed's time is over.
+feeds = Table(
+    "librarian_feeds",
+    metadata,
+    Column("id", String(64), primary_key=True),
+    Column("token_sha256", String(64), nullable=False, unique=True),
+    Column("agent", String(200), nullable=False, index=True),
+    Column("data", Text, nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+)
+
 audit_events = Table(
     "audit_events",
     metadata,
@@ -348,6 +361,60 @@ class StateStore:
                 .values(data="")
             )
             result = await conn.execute(delete(links).where(links.c.expires_at <= forgotten))
+            return result.rowcount or 0
+
+    # -- feeds --------------------------------------------------------------------
+
+    async def save_feed(
+        self, feed_id: str, token_sha256: str, agent: str, data: str, expires_at: datetime
+    ) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                insert(feeds).values(
+                    id=feed_id,
+                    token_sha256=token_sha256,
+                    agent=agent,
+                    data=data,
+                    expires_at=expires_at,
+                )
+            )
+
+    async def find_feed(self, token_sha256: str) -> tuple[str, datetime] | None:
+        """What a feed stands for, and until when it is good."""
+        async with self.engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    select(feeds.c.data, feeds.c.expires_at).where(
+                        feeds.c.token_sha256 == token_sha256
+                    )
+                )
+            ).first()
+        if row is None:
+            return None
+        return row[0], _aware(row[1])
+
+    async def live_feeds(self, agent: str, now: datetime) -> int:
+        """How many feeds of this agent are still good."""
+        async with self.engine.connect() as conn:
+            result = await conn.execute(
+                select(func.count())
+                .select_from(feeds)
+                .where(feeds.c.agent == agent)
+                .where(feeds.c.expires_at > now)
+            )
+            return int(result.scalar_one())
+
+    async def drop_feeds(self, now: datetime, forgotten: datetime) -> int:
+        """Empty the feeds whose time is over, and drop those whose time was over by
+        `forgotten`. Returns how many were dropped."""
+        async with self.engine.begin() as conn:
+            await conn.execute(
+                update(feeds)
+                .where(feeds.c.expires_at <= now)
+                .where(feeds.c.data != "")
+                .values(data="")
+            )
+            result = await conn.execute(delete(feeds).where(feeds.c.expires_at <= forgotten))
             return result.rowcount or 0
 
     # -- generic documents (write approvals, grants) ---------------------------------

@@ -56,6 +56,7 @@ out to; the only thing that connects *in* is approvers' browsers.
 | Agents, LiteLLM | `librarian.librarian.svc:8080` (A2A at `/`, MCP at `/mcp`, files for code in an agent's sandbox at `/v1/`) | Inside the cluster. For agents elsewhere, `ingress.a2a` on an internal address, or a route on your [agentgateway](integrations.md#agentgateway) (`agentgateway.enabled`). A proxy in front has to let an upload through: up to `files.upload_max_bytes` and a third more (nginx takes 1 MB unless told otherwise). |
 | Approvers' browsers | the approval pages (`ingress.pages`, at `publicUrl`) | Only approvers need to reach them: an **internal** address on your VPN or office network is enough. |
 | Code that holds a link and no key (only where `files.link_minutes` is set) | the agents' listener, `GET /v1/links/<token>` | From where that code runs, for example a sandbox for unreviewed code: that one path and nothing else. See [a link for one download](../README.md#a-link-for-one-download). |
+| Code that holds a feed and no key (only where `files.feed_minutes` is set) | the agents' listener, `GET /v1/feeds/<token>/...` | From where that code runs: those paths and nothing else. See [a feed for one API](../README.md#a-feed-for-one-api). |
 
 Nothing else connects in. Slack only shows a link (no webhooks or interactive buttons), the
 GitHub App has no webhook, your identity provider sends the *browser* back to the callback
@@ -536,7 +537,9 @@ Files that code uploads (`/v1/uploads`) are in the database too: an upload made 
 replica is named, shown to the approver and sent through any other. Each replica holds its
 own raw downloads (`/v1/raw`) in memory while it passes them on, two at a time. A link to
 a download (`/v1/links`) is in the database as well: it is made through one replica and
-collected through any other, and of two collections at the same moment one gets it.
+collected through any other, and of two collections at the same moment one gets it. A
+feed (`/v1/feeds`) is there too: opened through one replica and read through any other,
+each of which passes on four of its reads at a time.
 
 ## Running it
 
@@ -573,6 +576,14 @@ collected through any other, and of two collections at the same moment one gets 
   network policy stands in front of it, `GET /v1/links/*` has to be let through from where
   that code runs, and nothing else from there. That gateway sees the link's address;
   librarian's own access log and traces leave the token out.
+- **Feeds for a package manager that holds no key** ([what they are](../README.md#a-feed-for-one-api))
+  are off until you set `files.feed_minutes` and name the APIs in `files.feed_apis` (in
+  the chart: under `config.files`). Write the registry's entry with only the reads its
+  client makes (an index, a package's versions, a package), give it a credential that
+  can read and nothing more, and name the host it sends downloads on to, if it does. A
+  restore is many requests in a short time: they count against the agent's
+  `rate_limit_per_minute`. As with links, `GET /v1/feeds/*` has to be let through from
+  where that code runs, and nothing else from there.
 - **Turning things on later**: writes per agent (`write_apis`; the operations themselves are
   enabled from the Slack card or the console when an agent first asks), standing grants
   (`config.writes.grants`; approvers also create them from the approval page of a write or a

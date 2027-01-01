@@ -129,6 +129,15 @@ environment: where librarian is served, which is the address of this tool server
   is about to collect it, and only for what it needs: whoever holds the link gets the
   answer. Where librarian says that links are switched off, there are none here: say so,
   and never give that code your key instead.
+- **A registry for code that has no key.** The same kind of place sometimes needs more
+  than one file: a package manager there asks a registry for an index and then for each
+  private package. `feed.sh <the registry's id at librarian>` prints an address that
+  stands in for that one API for some minutes, the API's own address it is used in place
+  of, and until when it is good. Hand the address over: there, the package manager is
+  pointed at `<feed>/<the path it would ask the registry for>` and needs no key. A feed
+  is for reads, of the one API, and only of an API that is set up for feeds: where
+  librarian refuses, there is none, so say that, and never give that code your key
+  instead. Ask for a feed when the other side is about to use it.
 - **A repository on GitHub.** `github-snapshot.sh OWNER REPO REF DIR` puts the
   repository's files into `DIR`. Edit them there in place, then run
   `github-push.sh DIR BRANCH "MESSAGE"` (add `new` to create the branch). It uploads what

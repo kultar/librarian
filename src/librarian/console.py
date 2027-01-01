@@ -331,6 +331,7 @@ EVENT_LABELS = {
     "upload": "Upload",
     "link_made": "Link made",
     "link_collected": "Link collected",
+    "feed_made": "Feed made",
     "too_large": "Answer too large",
     "auth_set": "Authentication set",
     "person_disconnected": "Signed out",

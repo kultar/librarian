@@ -75,7 +75,7 @@ from librarian.console import (
 )
 from librarian.credentials import CredentialRequest
 from librarian.executor import PolicyDenied
-from librarian.files import FILES_PREFIX, LINK_PREFIX, file_routes
+from librarian.files import FEED_PREFIX, FILES_PREFIX, LINK_PREFIX, file_routes
 from librarian.mcp_server import build_mcp
 from librarian.oauth import ConsentRequest
 from librarian.principals import Issuer, PrincipalError, PrincipalVerifier
@@ -574,10 +574,11 @@ class CallerAuthMiddleware(BaseHTTPMiddleware):
         is_files = path.startswith(FILES_PREFIX)  # plain HTTP for code beside the agent
         if not (is_a2a or is_mcp or is_files):
             return await call_next(request)
-        if request.method == "GET" and path.startswith(LINK_PREFIX):
-            # A link is collected by whoever holds it, with no key: the read is made as
-            # the agent that asked for the link. What the request says of who sends it (a
-            # header a platform put there, right or wrong) is not looked at.
+        if request.method == "GET" and path.startswith((LINK_PREFIX, FEED_PREFIX)):
+            # A link is collected by whoever holds it, with no key, and a feed is read
+            # through the same way: the read is made as the agent that asked for the link
+            # or the feed. What the request says of who sends it (a header a platform
+            # put there, right or wrong) is not looked at.
             return await call_next(request)
         if not self.keys and self.actors is None:
             caller = Caller(agent="anonymous", authenticated=False)
@@ -850,6 +851,7 @@ async def _sweep_forever(librarian: Librarian) -> None:
                 await librarian.enablement.sweep()
                 await librarian.uploads.sweep()
                 await librarian.links.sweep()
+                await librarian.feeds.sweep()
                 await librarian.reviews.refresh()
                 await librarian.approvals.close_interrupted()
             except Exception:

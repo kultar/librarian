@@ -790,6 +790,8 @@ is no such thing until a person switches it on.
 | `POST /v1/raw` | what `execute` takes, as JSON (without `select`, `max_pages`, `lines` and `find`) | the API's answer as the bytes it came in, with its status and content type, and where it came from in `X-Librarian-Url` |
 | `POST /v1/links` | what `/v1/raw` takes | `{"link": "<address>/v1/links/<token>", "expires_at": ..., "id": ..., "command": "wget -q -O FILE '<link>'", "or_with_curl": ...}`; the link and its time also as headers (`X-Librarian-Link`, `X-Librarian-Link-Until`). Only where `files.link_minutes` is set |
 | `GET /v1/links/<token>` | nothing, and no key | what `/v1/raw` would answer the agent that asked for the link: once |
+| `POST /v1/feeds` | `{"api": "<an API's id>"}` | `{"feed": "<address>/v1/feeds/<token>", "expires_at": ..., "id": ..., "api": ..., "stands_in_for": "<the API's own address>"}`; the feed, its time and what it stands in for also as headers (`X-Librarian-Feed`, `X-Librarian-Feed-Until`, `X-Librarian-Feed-For`). Only where `files.feed_minutes` is set and the API is in `files.feed_apis` |
+| `GET /v1/feeds/<token>/<a path of the API>` | nothing, and no key | what the API answers to that read, as `/v1/raw` would give it to the agent that asked for the feed: as often as asked, until the feed's time is over |
 
 **A write names an upload** where the content goes, in a `write`, a `write_plan` or a plan
 sent to `/v1/plan`: `{"content": {"$upload": "<id>"}}`, or
@@ -860,6 +862,8 @@ sh upload.sh logo.png                            # {"$upload": "9c1e...", "as": 
 sh download.sh '{"api": "github", "operation": "repos_get-content", "args": {...}}' out.bin
 sh link.sh '{"api": "github", "operation": "repos_download-tarball-archive", "args": {...}}'
 # http://librarian.example.com:8080/v1/links/4nZ...  (and until when it is good)
+sh feed.sh packages
+# http://librarian.example.com:8080/v1/feeds/9qT...  (what it stands in for, and until when)
 
 sh github-snapshot.sh acme payments main work/   # the repository's files at main, into work/
 # ... the agent edits files in work/ in place ...
@@ -869,7 +873,9 @@ sh github-push.sh work/ agent/billing "Billing: add tax"     # or: ... "message"
 
 `upload.sh` prints the reference to put in a write's body; `download.sh` keeps a read's
 answer in a file. `link.sh` asks for [a link](#a-link-for-one-download) to one read and
-prints it: for code elsewhere that holds no key, which collects with one `wget`. An agent that asks `execute` for an answer too large to hand over is
+prints it: for code elsewhere that holds no key, which collects with one `wget`. `feed.sh`
+asks for [a feed](#a-feed-for-one-api) of one API: an address that code elsewhere uses in
+place of the API's own, for a package manager that asks a registry many things. An agent that asks `execute` for an answer too large to hand over is
 given the request for it, and a `wget` command that does the same without the script
 ([a text too large to hand over](#big-apis)). `github-snapshot.sh` downloads the archive of a commit and records every
 file's hash. `github-push.sh` uploads the files that changed since, each checked against
@@ -929,6 +935,55 @@ which has an identity, asks for a link to that one read (`POST /v1/links`, with 
   agent's own request came to, like the command in a `too_large` answer. Opened in a
   browser it is a file to save, never a page, and its answer says `Cache-Control: no-store`:
   nothing on the way keeps a download to hand it out again.
+
+### A feed for one API
+
+A link brings one download. Some of what code without an identity needs is not one
+download: a package manager in a test sandbox restores a build's private packages from a
+registry, and that is a conversation. It reads an index that says where the packages
+are, then a list of versions, then each package. So the agent asks for a feed of that one
+API (`POST /v1/feeds` with `{"api": "<id>"}`) and hands over the address it is given.
+Whoever holds it uses it in place of the API's own address: `<feed>/<a path of the API>`.
+
+```bash
+sh feed.sh packages            # the registry's id at librarian
+# http://librarian.example.com:8080/v1/feeds/9qT...
+# in place of https://packages.example.com
+# good until 2026-03-01T10:20:00+00:00
+dotnet nuget update source private --source "<feed>/acme/index.json"     # in the sandbox
+```
+
+- **Off unless a person switches it on, for the APIs a person names.** `files.feed_minutes`
+  says how long a feed is good for, from 1 to 120 minutes; `0`, the default, means there
+  are no feeds. `files.feed_apis` lists the APIs a feed may be made for, by the id of
+  their registry entry, and is empty by default. A feed opens every read that entry
+  holds to whoever holds the feed, so name entries that are a feed and nothing else: a
+  package registry, with the three or four reads a client makes. Never a whole
+  platform's API.
+- **Reads, and only the ones the entry holds.** A request through a feed is matched to
+  the entry's operations by its path: a `GET`, whose access is `read`, and of several
+  that fit the one whose own path is written out the furthest. What fits none is
+  answered HTTP 404 and nothing is sent. Nothing but a GET is answered. Of the query,
+  what that operation has as a parameter is passed on; of the request's headers, none.
+- **Every read is the agent's own**, exactly as through a link: checked in full when it
+  is made, under the agent's rules as they were when it asked for the feed, counted
+  against its rate limit (a restore is a burst of requests: see `rate_limit_per_minute`),
+  sent with the credential librarian holds, and on the agent's record as a read of its
+  own. The audit trail also has the agent asking (`feed_made`). Who read through the
+  feed is not known.
+- **The API's address is replaced by the feed's** in what comes back, where that is text
+  a client reads addresses out of (JSON, XML, plain text, up to 5 MB): so an index that
+  names the API's own address for its packages leads back to the feed. A package is
+  passed on as the bytes it came in. Where the API sends a download on to another host,
+  that host has to be named for the operation as for any raw download
+  ([downloads that are sent on](docs/registry.md#a-download-from-another-host-redirect_hosts)).
+- **For minutes, as often as asked.** Unlike a link a feed is not used up, which is what
+  a registry's client needs. After its time it answers HTTP 410, and an hour later 404.
+  An agent may have 5 feeds open (HTTP 429 for one more). Taking an API out of
+  `files.feed_apis` closes its feeds at once.
+- **The token is told once and kept nowhere**, as a link's is: only its SHA-256 is kept,
+  the audit trail names a feed by an id of its own, and librarian's access log and traces
+  leave the token out (`/v1/feeds/[feed]/...`).
 
 ## The console
 
@@ -1418,6 +1473,8 @@ name in capitals, with `__` between the levels (`writes.max_grant_days` is
 | `files.upload_kept_bytes` | `200000000` | How much one agent may have uploaded and not yet lost to time |
 | `files.download_max_bytes` | `50000000` | The largest answer passed on as bytes (`/v1/raw`). Two are held in memory at a time, each about twice its size while it arrives. `0`: no raw downloads |
 | `files.link_minutes` | `0` | How many minutes [a link for one download](#a-link-for-one-download) is good for, at most `60`: whoever holds the link collects that one answer once, with no key, as a read of the agent that asked. `0`: no links |
+| `files.feed_minutes` | `0` | How many minutes [a feed for one API](#a-feed-for-one-api) is good for, at most `120`: whoever holds its address makes that API's reads through it, with no key, each as a read of the agent that asked. `0`: no feeds |
+| `files.feed_apis` | `[]` | The APIs a feed may be made for, by the id of their registry entry. A feed opens every read such an entry holds, so name only entries that are a package registry and nothing else |
 
 **People: who an agent acts for, and who approves**
 

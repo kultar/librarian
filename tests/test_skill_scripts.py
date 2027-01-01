@@ -520,6 +520,41 @@ async def test_a_link_is_asked_for_with_the_key_and_collected_without_one(
     assert code != 0 and "usage: link.sh REQUEST" in said
 
 
+async def test_a_feed_is_asked_for_with_the_key_and_read_through_without_one(
+    librarian: Librarian, github: GitHub, router: Router, box: Sandbox
+) -> None:
+    """The agent's side asks for a feed of one API with the skill's script. The other
+    side has no key and none of the skill: it reads that API at the feed's address."""
+    librarian.settings.files.feed_minutes = 20
+    librarian.settings.files.feed_apis = ["github"]
+    picture = bytes(range(256)) * 40  # every byte there is, zero among them
+    router.add("GET", f"{REPO}/commits/logo", lambda r: httpx.Response(200, content=picture))
+    code, said = await box.script("feed.sh", "github")
+    assert code == 0, said
+    feed, stands, good = said.splitlines()
+    assert feed.startswith(f"{box.base}/v1/feeds/")
+    assert stands == f"in place of {API}"
+    assert re.fullmatch(r"good until 20\d\d-\d\d-\d\dT[0-9:+]+", good), good
+    read = 'wget -q -O "$2" "$1"'  # a path of the API, at the feed's address
+    where = f"{feed}/repos/{ARGS['owner']}/{ARGS['repo']}/commits/logo"
+    for name in ("got.png", "again.png"):  # as often as it is asked, while its time lasts
+        code, out = await box.sh(read, None, where, f"{box.work}/{name}")
+        assert code == 0, out.decode()
+        assert await box.read(name) == picture
+    # What librarian refuses to open a feed of is said in its words.
+    code, said = await box.script("feed.sh", "tracker")
+    assert code != 0 and "no feed was opened (HTTP 403)" in said and "files.feed_apis" in said
+    code, said = await box.script("feed.sh", "github", key="wrong")
+    assert code != 0 and "(HTTP 401): librarian does not know who is asking" in said
+    librarian.settings.files.feed_minutes = 0
+    code, said = await box.script("feed.sh", "github")
+    assert code != 0 and "no feed was opened (HTTP 404)" in said
+    assert "feeds are switched off here" in said
+    for wrong in ([], ['{"api":"github"}'], ["git hub"]):
+        code, said = await box.script("feed.sh", *wrong)
+        assert code != 0 and ("usage: feed.sh API" in said or "API is the API's id" in said)
+
+
 @pytest.mark.skipif(bool(IMAGE), reason="looks at what a script sends, on this machine")
 async def test_without_a_key_the_header_is_there_for_the_platform_to_replace(
     tmp_path: Path,

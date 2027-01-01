@@ -10,7 +10,7 @@ import secrets as pysecrets
 import time
 import traceback
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -76,6 +76,7 @@ from librarian.drift import Change, diff, only_bodies, proposed_update, told, wo
 from librarian.enablement import EnableState, EnableWriteBroker, EnableWriteRequest
 from librarian.errors import ApiUnavailable, LibrarianError
 from librarian.executor import CredentialMissing, Download, Executor, PolicyDenied, api_said
+from librarian.feeds import Feed, FeedError, Feeds, read_for
 from librarian.finddocs import (
     SearchDidNotRun,
     Searcher,
@@ -472,6 +473,7 @@ class Librarian:
             kept_bytes=files.upload_kept_bytes,
         )
         self.links = Links(self.state)
+        self.feeds = Feeds(self.state)
         self.reviews = ReviewBroker(
             self.notifier,
             self.audit,
@@ -663,6 +665,62 @@ class Librarian:
         await self.executor.check_read(request, caller)
         keep = timedelta(minutes=self.settings.files.link_minutes)
         return await self.links.make(request, caller, keep)
+
+    def no_feeds(self) -> str | None:
+        """Why there are no feeds here, where there are none."""
+        files = self.settings.files
+        if files.download_max_bytes <= 0:
+            return "raw downloads are switched off here (files.download_max_bytes)"
+        if files.feed_minutes <= 0:
+            return "feeds are switched off here (files.feed_minutes is 0)"
+        return None
+
+    async def feed(self, api: str, caller: Caller) -> tuple[str, Feed, ApiEntry]:
+        """A feed of one API (`/v1/feeds`): whoever holds it makes that API's reads
+        through it for some minutes, with no key, each as `caller`. What can be known
+        now is checked now: that a person has named this API for feeds, and that this
+        caller may use it. Every read is checked again, in full, when it is made.
+        Returns the feed's token, what is kept of the feed, and the API's entry."""
+        off = self.no_feeds()
+        if off:
+            raise FeedError(off, 404)
+        if api not in self.settings.files.feed_apis:
+            raise FeedError(
+                f"no feed is made for {api!r}: a feed is for an API that a person has named "
+                "for feeds here (files.feed_apis)",
+                403,
+            )
+        if self.registry.get(api) is None:
+            await self.registry.refresh_stored()
+        known = self.executor.policy.api(api, caller)
+        if not known.allowed or known.entry is None:
+            raise PolicyDenied(known.reason)
+        keep = timedelta(minutes=self.settings.files.feed_minutes)
+        token, made = await self.feeds.make(api, caller, keep)
+        return token, made, known.entry
+
+    async def feed_read(
+        self, feed: Feed, path: str, query: Mapping[str, str]
+    ) -> tuple[CallRequest, ApiEntry]:
+        """The read that a GET of `path` through this feed is, and the entry of the API
+        it is made of. Nothing is sent and nothing is decided here but which read it is:
+        whether the feed's caller may make it is the read's own check."""
+        if feed.api not in self.settings.files.feed_apis:
+            raise FeedError("this API is no longer one that feeds are made for here", 410)
+        entry = self.registry.get(feed.api)
+        if entry is None:
+            await self.registry.refresh_stored()
+            entry = self.registry.get(feed.api)
+        if entry is None:
+            raise FeedError(f"the API {feed.api!r} is not known here any more", 410)
+        wanted = read_for(entry, path, query)
+        if wanted is None:
+            raise FeedError(
+                f"{entry.name} has no read at this address that librarian knows of: a feed "
+                "passes on only the reads its API's entry holds",
+                404,
+            )
+        return wanted, entry
 
     async def fetch(
         self,
