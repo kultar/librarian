@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.29)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.30)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.29.0
+docker pull ghcr.io/kultar/librarian:0.30.0
 ```
 
 ### What happens on a request
@@ -1823,6 +1823,11 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   and on its record, and what comes back points at the feed in place of the API. Only
   for the APIs a person names (`files.feed_apis`), and off until switched on
   (`files.feed_minutes`)
+- **v0.30**: a push with its pull request. `github-push.sh`, which sends a sandbox's
+  changed files as one plan, can end that plan with the pull request
+  (`--open-pull-request`, or `--update-pull-request` for the text of one that is open)
+  and with further steps such as answers to review comments (`--then`): a person
+  approves the push and what belongs to it once, and the agent types no file
 
 ### Next
 
