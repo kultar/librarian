@@ -42,7 +42,7 @@
     <h1>One librarian for every API your agents&nbsp;use.</h1>
     <p class="lede">Agents ask librarian for data instead of carrying their own API keys. It learns an API the first time one is needed, asks a person for the key once, serves reads within policy, and holds every write for a person's approval unless an approver decided in advance.</p>
     <div class="install"><pre><code>pip install librarian-a2a
-docker pull ghcr.io/kultar/librarian:0.28.0</code></pre></div>
+docker pull ghcr.io/kultar/librarian:0.29.0</code></pre></div>
     <div class="actions">
       <a class="btn" href="https://github.com/kultar/librarian/blob/main/docs/getting-started.md">Try it in ten minutes</a>
       <a class="btn quiet" href="https://github.com/kultar/librarian/blob/main/docs/deploy.md">Deploy it for a team</a>
@@ -212,7 +212,7 @@ docker compose up -d
         <h3>For your team</h3>
         <p>A Helm chart with oauth2-proxy sign-in, Postgres for the registry and every decision, AWS Secrets Manager for keys, and a GitHub repository that receives a commit for each approved decision. Two or more replicas, no volumes, nothing exposed to the internet.</p>
 <pre><code>helm install librarian oci://ghcr.io/kultar/charts/librarian \
-  --version 0.28.0 -n librarian -f values.yaml
+  --version 0.29.0 -n librarian -f values.yaml
 helm test librarian -n librarian</code></pre>
         <a href="https://github.com/kultar/librarian/blob/main/docs/deploy.md">Deploying for a team</a>
       </div>
@@ -318,6 +318,7 @@ substrate:
         <li>What a write replaces: where an API's entry says how to read what is there now, the approval page shows each file's size now beside its size after</li>
         <li>Files for code beside an agent: a script in the agent's sandbox uploads a file that a write then names, sends a plan, and gets a read's answer as bytes, so that no model types a file; and a text too large to hand over is read by its lines, found by its words, or fetched whole by a command the answer gives</li>
         <li>A link for one download: an agent asks for a link to one read and hands it to code that holds no identity of its own, such as a sandbox that runs a pull request's tests; whoever holds the link collects the answer once, within minutes, and the read is made as the agent that asked</li>
+        <li>A feed for one API: a package manager in such a sandbox asks a registry many things, so the agent asks for a feed of that one API and whoever holds its address reads the API through it for some minutes, with no key; every read is the asking agent's own, and only for the APIs a person names</li>
       </ul></div>
       <div><h3>Next</h3><ul>
         <li>Console actions that answer at once everywhere, with model guidance and Slack updates finishing in the background as the record already does</li>

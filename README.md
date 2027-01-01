@@ -28,7 +28,7 @@ credential out.
                                └── planner (Pydantic AI, optional) ──► any model / LiteLLM
 ```
 
-> Status: **alpha (v0.28)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
+> Status: **alpha (v0.29)**. Expect breaking changes. Website: [librarian-agent.com](https://librarian-agent.com/).
 
 <!-- mcp-name: io.github.kultar/librarian -->
 
@@ -93,7 +93,7 @@ and whether a model was involved, so a week of real traffic shows the split.
 ```bash
 pip install librarian-a2a                  # the CLI and import are `librarian`
 uvx librarian-a2a serve                    # or run it without installing (same CLI)
-docker pull ghcr.io/kultar/librarian:0.28.0
+docker pull ghcr.io/kultar/librarian:0.29.0
 ```
 
 ### What happens on a request
@@ -1804,6 +1804,13 @@ it builds the package (`.github/scripts/pypi_readme.py`).
   answer once, within minutes, with no key; the read is made as the agent that asked, on
   its record. Only a hash of a link is kept, and there are no links until a person
   switches them on (`files.link_minutes`)
+- **v0.29**: a feed for one API. A package manager in such a sandbox needs more than one
+  download: it asks a registry for an index, then for each package. The agent asks for a
+  feed of that one API (`/v1/feeds`), and whoever holds its address reads the API through
+  it for some minutes, with no key; every read is the asking agent's own, under its rules
+  and on its record, and what comes back points at the feed in place of the API. Only
+  for the APIs a person names (`files.feed_apis`), and off until switched on
+  (`files.feed_minutes`)
 
 ### Next
 
