@@ -144,6 +144,17 @@ environment: where librarian is served, which is the address of this tool server
   changed, sends the plan itself and prints the approval id: ask `write_status` about that
   id. Do not build the tree step by hand when you can run the script, and do not run it a
   second time for the same change.
+  - The pull request goes in the same plan, so that the person approves once. After the
+    words above: `--open-pull-request "TITLE" --body FILE` opens one for the branch
+    (`--base BRANCH` says which branch it is for, when the snapshot was not taken at
+    that branch; `--draft` opens it as a draft). `--update-pull-request NUMBER --body
+    FILE` puts FILE in place of the text of one that is open. `--then FILE` adds more
+    steps, made last: FILE holds them as a JSON list, each as `write_plan` takes a step
+    (an answer to a review comment). Write these files outside `DIR`: everything in
+    `DIR` is sent as the repository's.
+  - One snapshot, one push. Once a push has been made, the branch is no longer where
+    the snapshot was taken: for the next change, take a new snapshot of the branch
+    into a new folder.
 - If you ever send such a request yourself and not with a script: every request to
   librarian needs an `Authorization` header (your key where you have one, any word where
   your platform signs your requests), and `?status=200` on the address makes a refusal

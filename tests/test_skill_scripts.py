@@ -102,6 +102,23 @@ GITHUB: dict[str, Any] = {
             "/git/refs/{ref}",
             {"name": "ref", "in": "path", "allow_slash": True},
         ),
+        operation("pulls_create", "POST", "/pulls"),
+        operation(
+            "pulls_update", "PATCH", "/pulls/{pull_number}", {"name": "pull_number", "in": "path"}
+        ),
+        operation(
+            "pulls_create-reply-for-review-comment",
+            "POST",
+            "/pulls/{pull_number}/comments/{comment_id}/replies",
+            {"name": "pull_number", "in": "path"},
+            {"name": "comment_id", "in": "path"},
+        ),
+        operation(
+            "issues_create-comment",
+            "POST",
+            "/issues/{issue_number}/comments",
+            {"name": "issue_number", "in": "path"},
+        ),
     ],
 }
 
@@ -143,6 +160,10 @@ class GitHub:
             ("POST", "/git/commits", "c1" * 20),
             ("POST", "/git/refs", ""),
             ("PATCH", "/git/refs/heads/agent/billing", ""),
+            ("POST", "/pulls", ""),
+            ("PATCH", "/pulls/7", ""),
+            ("POST", "/pulls/7/comments/55/replies", ""),
+            ("POST", "/issues/7/comments", ""),
         ):
             router.add(method, REPO + path, lambda r, sha=sha: self.take(r, sha))
 
@@ -382,6 +403,207 @@ async def test_a_new_branch_an_executable_and_what_is_not_sent(
     code, said = await box.script("github-push.sh", work, "agent/run", "Oops")
     assert code != 0 and "127 files changed, more than 100" in said
     assert librarian.approvals.pending() == []
+
+
+PULL_TEXT = (
+    '## What changed\n\nThe total now includes "tax" (see `order.tax`).\n\n'
+    "- a path: C:\\temp\\x\n- a tab:\there\n- \u00e9t\u00e9, 100% done\n"
+)
+
+
+async def test_a_push_opens_its_pull_request_in_the_same_plan(
+    librarian: Librarian, github: GitHub, box: Sandbox
+) -> None:
+    work = f"{box.work}/payments"
+    code, said = await box.script("github-snapshot.sh", "acme", "payments", "main", work)
+    assert code == 0, said
+    await box.write("payments/src/billing.py", b"def bill(order):\n    return order.total * 2\n")
+    # What the pull request says is a file beside the repository, not in it.
+    await box.write("pull.md", PULL_TEXT.encode())
+    title = 'Billing: "double" it'
+    code, said = await box.script(
+        "github-push.sh", work, "agent/double", "Double it", "new",
+        "--open-pull-request", title, "--body", f"{box.work}/pull.md",
+    )  # fmt: skip
+    assert code == 0, said
+    assert (
+        "1 files sent as one plan for acme/payments, branch agent/double, "
+        "with a pull request for main: pending_approval"
+    ) in said
+    # One approval for the push and its pull request: nobody is asked twice.
+    [approval] = librarian.approvals.pending()
+    assert [step.operation for step in approval.steps] == [
+        "git_create-tree",
+        "git_create-commit",
+        "git_create-ref",
+        "pulls_create",
+    ]
+    await librarian.approvals.approve(approval.id, "leads@x.test")
+    await done(approval)
+    assert approval.state is ApprovalState.EXECUTED, approval.note
+    assert github.sent[-2][:2] == ("POST", "/git/refs")
+    # The branch it is for is the one the snapshot was taken at; the text arrived as it
+    # was written, quotes, backslashes and all (but for the file's last line break).
+    assert github.sent[-1] == (
+        "POST",
+        "/pulls",
+        {
+            "title": title,
+            "head": "agent/double",
+            "base": "main",
+            "body": PULL_TEXT.rstrip("\n"),
+            "draft": False,
+        },
+    )
+
+    # As a draft, for another branch, and with no text at all.
+    code, said = await box.script(
+        "github-push.sh", work, "agent/draft", "Double it", "new",
+        "--draft", "--open-pull-request", "Draft", "--base", "release/1.x",
+    )  # fmt: skip
+    assert code == 0 and "with a pull request for release/1.x" in said, said
+    [approval] = librarian.approvals.pending()
+    assert approval.steps[-1].shown()["body"] == {
+        "title": "Draft",
+        "head": "agent/draft",
+        "base": "release/1.x",
+        "draft": True,
+    }
+    await librarian.approvals.deny(approval.id, "leads@x.test")
+
+
+async def test_a_push_brings_its_pull_request_up_to_date_and_answers_the_review(
+    librarian: Librarian, github: GitHub, box: Sandbox
+) -> None:
+    work = f"{box.work}/payments"
+    code, said = await box.script("github-snapshot.sh", "acme", "payments", "main", work)
+    assert code == 0, said
+    await box.write("payments/src/billing.py", b"def bill(order):\n    return order.total + 1\n")
+    await box.write("pull.md", b"Now with the fix.\n")
+    # More steps of the same plan, written as `write_plan` takes them, one to a line or not.
+    replies = [
+        {
+            "id": "reply",
+            "operation": "pulls_create-reply-for-review-comment",
+            "args": {**ARGS, "pull_number": 7, "comment_id": 55},
+            "body": {"body": 'Fixed: it said "total]" before.'},
+        },
+        {
+            "id": "note",
+            "operation": "issues_create-comment",
+            "args": {**ARGS, "issue_number": 7},
+            "body": {"body": "One push, [1] of 1."},
+        },
+    ]
+    await box.write("replies.json", ("\n \n" + json.dumps(replies, indent=2) + "\n\n").encode())
+    # The files are named from where the script is called, as a person would name them.
+    code, out = await box.sh(
+        'cd "$1" && LIBRARIAN_URL="$2" LIBRARIAN_KEY="$3" sh "$4/github-push.sh" payments '
+        "agent/billing Fix --update-pull-request 7 --body pull.md --then ./replies.json",
+        None, box.work, box.base, box.key, box.scripts,
+    )  # fmt: skip
+    said = out.decode()
+    assert code == 0, said
+    assert (
+        "1 files sent as one plan for acme/payments, branch agent/billing, "
+        "with the text of pull request 7, and more steps: pending_approval"
+    ) in said
+    [approval] = librarian.approvals.pending()
+    assert [step.operation for step in approval.steps] == [
+        "git_create-tree",
+        "git_create-commit",
+        "git_update-ref",
+        "pulls_update",
+        "pulls_create-reply-for-review-comment",
+        "issues_create-comment",
+    ]
+    await librarian.approvals.approve(approval.id, "leads@x.test")
+    await done(approval)
+    assert approval.state is ApprovalState.EXECUTED, approval.note
+    assert github.sent[-4][:2] == ("PATCH", "/git/refs/heads/agent/billing")
+    assert github.sent[-3:] == [
+        ("PATCH", "/pulls/7", {"body": "Now with the fix."}),
+        ("POST", "/pulls/7/comments/55/replies", {"body": 'Fixed: it said "total]" before.'}),
+        ("POST", "/issues/7/comments", {"body": "One push, [1] of 1."}),
+    ]
+
+    # A list with nothing in it adds nothing.
+    await box.write("none.json", b" [ ]\n")
+    code, said = await box.script(
+        "github-push.sh", work, "agent/billing", "Fix", "--then", f"{box.work}/none.json"
+    )
+    assert code == 0 and "branch agent/billing: pending_approval" in said, said
+    [approval] = librarian.approvals.pending()
+    assert approval.steps[-1].operation == "git_update-ref"
+    await librarian.approvals.deny(approval.id, "leads@x.test")
+
+
+async def test_a_pull_request_that_cannot_be_is_said_before_anything_is_sent(
+    librarian: Librarian, github: GitHub, box: Sandbox
+) -> None:
+    work = f"{box.work}/payments"
+    code, said = await box.script("github-snapshot.sh", "acme", "payments", "main", work)
+    assert code == 0, said
+    await box.write("payments/src/billing.py", b"def bill(order):\n    return 0\n")
+    await box.write("pull.md", b"Text.\n")
+    await box.write("payments/notes/pull.md", b"Text, in the wrong place.\n")
+    await box.write("steps.json", b'{"id": "one", "operation": "issues_create-comment"}\n')
+    text, steps = f"{box.work}/pull.md", f"{box.work}/steps.json"
+    refused = [
+        (["--open-pull-request", "T", "--update-pull-request", "7", "--body", text], "not both"),
+        (["--update-pull-request", "7"], "give it with --body FILE"),
+        (["--update-pull-request", "seven", "--body", text], "the pull request's number"),
+        (["--update-pull-request", "7", "--body", text, "--draft"], "that is opened"),
+        (["--update-pull-request", "7", "--body", text, "--base", "main"], "that is opened"),
+        (["--body", text], "go with --open-pull-request or --update-pull-request"),
+        (["--draft"], "go with --open-pull-request or --update-pull-request"),
+        (["--open-pull-request"], "--open-pull-request needs a value"),
+        (["--open-pull-request", ""], "--open-pull-request needs a value"),
+        (["--open-pull-request", "T", "--body"], "--body needs a value"),
+        (["--pull-request", "T"], "is not something this takes"),
+        # `new` goes fourth, before the rest.
+        (["--open-pull-request", "T", "new"], "is not something this takes"),
+        (["--open-pull-request", "T", "--body", f"{box.work}/nowhere.md"], "is not a file"),
+        (["--then", f"{box.work}/nowhere.json"], "is not a file"),
+        (["--open-pull-request", "T", "--body", f"{work}/notes/pull.md"], "keep it elsewhere"),
+        (["--then", steps], "does not hold a JSON list of steps"),
+        (["--open-pull-request", "T", "--base", ""], "--base needs a value"),
+    ]
+
+    async def push(*words: str) -> tuple[int, str]:
+        return await box.script("github-push.sh", work, "agent/x", "Edit", *words)
+
+    for words, why in refused:
+        code, said = await push(*words)
+        assert code != 0 and why in said, (words, said)
+    # The branch that is pushed cannot be the one its pull request is for.
+    code, said = await box.script(
+        "github-push.sh", work, "main", "Edit", "--open-pull-request", "T"
+    )
+    assert code != 0 and "say which branch the pull request is for" in said, said
+    # A snapshot taken at a commit names no branch: the pull request's has to be said.
+    code, _ = await box.sh('sed -i "s/^ref=.*/ref=$2/" "$1/.librarian/base"', None, work, COMMIT)
+    assert code == 0
+    code, said = await push("--open-pull-request", "T")
+    assert code != 0 and "say which branch the pull request is for: --base BRANCH" in said, said
+    code, _ = await box.sh(
+        'sed -i "s/^ref=.*/ref=$2/" "$1/.librarian/base"', None, work, COMMIT[:7]
+    )
+    assert code == 0
+    code, said = await push("--open-pull-request", "T")
+    assert code != 0 and "say which branch the pull request is for: --base BRANCH" in said, said
+    # Nothing was uploaded for any of these, and nobody was asked anything.
+    assert librarian.approvals.pending() == [] and github.sent == []
+    # A branch by its full name is that branch.
+    code, _ = await box.sh(
+        'sed -i "s|^ref=.*|ref=refs/heads/main|" "$1/.librarian/base"', None, work
+    )
+    assert code == 0
+    code, said = await push("new", "--open-pull-request", "T")
+    assert code == 0 and "with a pull request for main" in said, said
+    [approval] = librarian.approvals.pending()
+    assert approval.steps[-1].shown()["body"]["base"] == "main"
+    await librarian.approvals.deny(approval.id, "leads@x.test")
 
 
 async def test_a_script_is_told_why(librarian: Librarian, github: GitHub, box: Sandbox) -> None:

@@ -869,6 +869,9 @@ sh github-snapshot.sh acme payments main work/   # the repository's files at mai
 # ... the agent edits files in work/ in place ...
 sh github-push.sh work/ agent/billing "Billing: add tax"     # or: ... "message" new
 # 4 files sent as one plan for acme/payments, branch agent/billing: pending_approval (approval 3f2a...)
+# the pull request in the same plan, its text from a file kept outside work/:
+sh github-push.sh work/ agent/tax "Billing: add tax" new --open-pull-request "Billing: add tax" --body pull.md
+# 4 files sent as one plan for acme/payments, branch agent/tax, with a pull request for main: pending_approval (approval 9c1d...)
 ```
 
 `upload.sh` prints the reference to put in a write's body; `download.sh` keeps a read's
@@ -882,6 +885,15 @@ file's hash. `github-push.sh` uploads the files that changed since, each checked
 its hash on arrival, and sends one plan: a blob for each file that is not text, a tree
 (changed and new files by reference, deleted ones named as gone), a commit on the
 snapshot's commit, and the branch moved forward without force (or created, with `new`).
+The same plan can end with the pull request, so that a person approves the push and
+what belongs to it once: `--open-pull-request TITLE` opens one for the branch, with
+`--body FILE` as its text, for the branch the snapshot was taken at or the one
+`--base BRANCH` names, as a draft with `--draft`; `--update-pull-request NUMBER` puts
+`--body FILE` in place of the text of one that is open; `--then FILE` adds further steps
+after those, from a JSON list written as `write_plan` takes steps (answers to review
+comments). These files are kept outside the folder, where every file is the
+repository's. One snapshot is one push: after it the branch has moved, and the next
+change starts from a new snapshot.
 The model types no file and no id; it runs the script and asks `write_status` about the
 approval it prints. What is refused is said in librarian's or GitHub's words. More than
 100 changed files are taken for a build's output and not sent
